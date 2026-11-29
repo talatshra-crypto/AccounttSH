@@ -3,10 +3,10 @@
 نظام ادارة المخازن والمحاسبة
 يعمل بـ Python فقط - بدون اي مكتبات خارجية
 """
-import sqlite3, json, os, sys, hashlib, time, webbrowser, threading, signal, shutil, base64, secrets
+import re, sqlite3, json, os, sys, hashlib, time, webbrowser, threading, signal, shutil, base64, secrets
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
-from datetime import datetime
+from datetime import datetime, timezone
 
 PORT = int(os.environ.get('PORT', 8080))
 SESSION_MAX_AGE_SECONDS = 12 * 60 * 60  # صلاحية الجلسة: 12 ساعة
@@ -20,17 +20,23 @@ os.makedirs(BACKUP_DIR, exist_ok=True)
 # ══════════════════════════════════════════════
 LOGIN_MAX_ATTEMPTS_PER_ACCOUNT = 5     # عدد المحاولات الفاشلة المسموحة لنفس (IP + اسم المستخدم)
 LOGIN_MAX_ATTEMPTS_PER_IP      = 20    # عدد المحاولات الفاشلة المسموحة لنفس الـ IP (كل الحسابات)
+LOGIN_MAX_ATTEMPTS_PER_USERNAME = 30   # حد إضافي لكل اسم مستخدم مهما تغيّر الـ IP
 LOGIN_LOCKOUT_SECONDS          = 10 * 60  # مدة القفل: 10 دقائق
 
 _login_attempts = {}   # key -> [timestamps من المحاولات الفاشلة]
 _login_lock = threading.Lock()
 
 def _client_ip(req):
-    """يحاول قراءة IP الحقيقي للعميل (يدعم X-Forwarded-For خلف بروكسي مثل Railway)"""
+    """IP العميل. ترويسات البروكسي يكتبها العميل كما يشاء، فلا تُقرأ إلا خلف بروكسي موثوق
+    (Railway أو TRUST_PROXY=1)، ويؤخذ آخر عنوان أضافه البروكسي لا أولُ عنوان."""
     try:
-        xff = req.headers.get("X-Forwarded-For", "")
-        if xff:
-            return xff.split(",")[0].strip()
+        if os.environ.get("TRUST_PROXY") or os.environ.get("RAILWAY_ENVIRONMENT"):
+            real = req.headers.get("X-Real-IP", "").strip()
+            if real:
+                return real
+            xff = req.headers.get("X-Forwarded-For", "")
+            if xff:
+                return xff.split(",")[-1].strip()
         return req.client_address[0]
     except Exception:
         return "unknown"
@@ -54,6 +60,9 @@ def check_login_rate_limit(ip, username):
     allowed_acc, retry_acc = _login_rl_check("acc:"+ip+"|"+username.lower(), LOGIN_MAX_ATTEMPTS_PER_ACCOUNT)
     if not allowed_acc:
         return False, retry_acc
+    allowed_user, retry_user = _login_rl_check("user:"+username.lower(), LOGIN_MAX_ATTEMPTS_PER_USERNAME)
+    if not allowed_user:
+        return False, retry_user
     return True, 0
 
 def record_failed_login(ip, username):
@@ -61,6 +70,7 @@ def record_failed_login(ip, username):
     with _login_lock:
         _login_attempts.setdefault("ip:"+ip, []).append(now)
         _login_attempts.setdefault("acc:"+ip+"|"+username.lower(), []).append(now)
+        _login_attempts.setdefault("user:"+username.lower(), []).append(now)
         # تنظيف دوري بسيط لمنع تضخم الذاكرة على المدى الطويل
         if len(_login_attempts) > 5000:
             for k in list(_login_attempts.keys()):
@@ -72,14 +82,18 @@ def clear_login_attempts(ip, username):
     with _login_lock:
         _login_attempts.pop("ip:"+ip, None)
         _login_attempts.pop("acc:"+ip+"|"+username.lower(), None)
+        _login_attempts.pop("user:"+username.lower(), None)
 
 # ══════════════════════════════════════════════
 #  قاعدة البيانات
 # ══════════════════════════════════════════════
+_tls = threading.local()
+
 def get_db():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
+    if hasattr(_tls, "conns"): _tls.conns.append(conn)
     return conn
 
 def rows(cur): return [dict(r) for r in cur.fetchall()]
@@ -413,7 +427,7 @@ def init_db():
     except: pass
     if not row1(c.execute("SELECT id FROM users WHERE username='admin'")):
         c.execute("INSERT INTO users(username,password,full_name,role,is_active,salt) VALUES(?,?,?,?,?,?)",
-                  ("admin", hashlib.sha256("admin123".encode()).hexdigest(), "المدير العام", "admin", 1, ""))
+                  ("admin", hashlib.sha256(os.environ.get("ADMIN_PASSWORD", "admin123").encode()).hexdigest(), "المدير العام", "admin", 1, ""))
     # إعدادات افتراضية
     defaults = [
         ("currency", "₪"),
@@ -440,6 +454,24 @@ def init_db():
         ]
         for name, icon in default_categories:
             c.execute("INSERT INTO expense_categories(name,icon,is_default) VALUES(?,?,1)", (name, icon))
+    c.commit()
+    for ddl in ("ALTER TABLE users ADD COLUMN must_change INTEGER DEFAULT 0",
+                "ALTER TABLE service_orders ADD COLUMN stock_applied INTEGER DEFAULT 1"):
+        try: c.execute(ddl)
+        except sqlite3.OperationalError: pass      # العمود موجود
+    for name, target in (("sale_items_sale", "sale_items(sale_id)"), ("sale_items_product", "sale_items(product_id)"),
+                         ("purchase_items_pur", "purchase_items(purchase_id)"), ("purchase_items_product", "purchase_items(product_id)"),
+                         ("units_product", "product_units(product_id,status)"), ("units_sale", "product_units(sale_id)"),
+                         ("units_purchase", "product_units(purchase_id)"), ("payments_ref", "payments(ref_type,ref_id)"),
+                         ("payments_party", "payments(party_type,party_id)"), ("sales_customer", "sales(customer_id)"),
+                         ("purchases_supplier", "purchases(supplier_id)")):
+        c.execute(f"CREATE INDEX IF NOT EXISTS idx_{name} ON {target}")
+    sanitize_database(c)
+    c.commit()
+    # فواتير بقيت حالتها «مدفوع» رغم ارتداد شيكها: يُعاد احتساب حالتها
+    for ref_type, ref_id in c.execute(
+            "SELECT DISTINCT ref_type, ref_id FROM payments WHERE " + _BOUNCED_SQL).fetchall():
+        PaymentsDAO.update_invoice_status(c, ref_type, ref_id)
     c.commit()
     c.close()
     print("قاعدة البيانات جاهزة")
@@ -469,14 +501,14 @@ def check_auth(req):
     c = get_db()
     u = row1(c.execute("""
         SELECT u.id, u.username, u.full_name, u.role, u.is_active, u.password, u.salt, u.permissions,
-               s.created_at AS session_created_at
+               u.must_change, s.created_at AS session_created_at
         FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?
     """, (token,)))
     if u:
         # انتهاء صلاحية الجلسة بعد 12 ساعة من إنشائها
         try:
             created = datetime.strptime(u["session_created_at"], "%Y-%m-%d %H:%M:%S")
-            if (datetime.now() - created).total_seconds() > SESSION_MAX_AGE_SECONDS:
+            if (datetime.now(timezone.utc).replace(tzinfo=None) - created).total_seconds() > SESSION_MAX_AGE_SECONDS:
                 c.execute("DELETE FROM sessions WHERE token=?", (token,))
                 c.commit()
                 c.close()
@@ -557,8 +589,205 @@ def user_can_sales(user):
     return user_can_page(user, "pos") or user_can_page(user, "sales")
 
 
+#  تنقية المدخلات: منع حقن HTML / JavaScript من جذره
+# ══════════════════════════════════════════════
+# المحارف التي تسمح بالخروج من نص إلى HTML أو JavaScript تُستبدل بأشباهها المطبعية عند الإدخال،
+# فيبقى النص مقروءًا ولا يُنفَّذ أينما عُرض.
+_SAFE_TABLE = str.maketrans({"<": "‹", ">": "›", '"': "״", "'": "’", "`": "ˋ", "\\": "＼", "&": "＆"})
+_RAW_KEYS = {"password", "old_password", "new_password", "data"}
+_IMAGE_KEYS = {"image", "cheque_image"}
+_IMAGE_RE = re.compile(r"data:image/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]*")
+_NUMERIC_KEYS = {"id", "qty", "price", "amount", "total", "discount", "stock", "buy_price", "sell_price", "cost_price",
+                 "balance", "base_salary", "service_fee", "parts_cost", "adjustment", "warranty_days",
+                 "day_of_month", "is_active", "track_serial"}
+
+class InputError(Exception):
+    pass
+
+def clean_text(v):
+    return v.translate(_SAFE_TABLE)
+
+def clean_input(value, key=""):
+    if key in _NUMERIC_KEYS or key.endswith("_id"):
+        if value is None or value == "" or isinstance(value, (bool, int, float)):
+            return value
+        try:
+            float(value)
+        except (TypeError, ValueError):
+            raise InputError(f"قيمة غير رقمية في الحقل {clean_text(key)}")
+        return value
+    if isinstance(value, dict):
+        return {clean_text(str(k)): clean_input(v, str(k)) for k, v in value.items()}
+    if isinstance(value, list):
+        return [clean_input(v, key) for v in value]
+    if isinstance(value, str):
+        if key in _RAW_KEYS:
+            return value
+        if key in _IMAGE_KEYS:
+            return value if _IMAGE_RE.fullmatch(value) else ""
+        return clean_text(value)
+    return value
+
+def sanitize_database(c):
+    """ينقّي البيانات المخزّنة سابقًا (قاعدة قديمة أو نسخة مستعادة). آمن للتكرار."""
+    skip = {("users", "password"), ("users", "salt"), ("users", "permissions")}
+    tables = [r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")]
+    for t in tables:
+        if t == "sessions": continue
+        for col in c.execute(f"PRAGMA table_info({t})").fetchall():
+            name, ctype = col[1], (col[2] or "").upper()
+            if (t, name) in skip: continue
+            numeric = ctype in ("INTEGER", "REAL")
+            found = c.execute(f"SELECT rowid, {name} FROM {t} WHERE typeof({name})='text' AND {name}<>''").fetchall()
+            for rowid, val in found:
+                if numeric:
+                    try:
+                        float(val); continue
+                    except ValueError:
+                        new = None if name.endswith("_id") else 0
+                else:
+                    new = clean_input(val, name if name in _IMAGE_KEYS else "")
+                if new != val:
+                    try:
+                        c.execute(f"UPDATE {t} SET {name}=? WHERE rowid=?", (new, rowid))
+                    except sqlite3.IntegrityError:     # قيمة فريدة تطابق أخرى بعد التنقية
+                        c.execute(f"UPDATE {t} SET {name}=? WHERE rowid=?", (f"{new} ({rowid})", rowid))
+
+# ══════════════════════════════════════════════
+#  صلاحيات الـ API: تُفحص في الخادم لكل طلب
+# ══════════════════════════════════════════════
+def _party_pages(party_type, write):
+    if party_type == "supplier":
+        return {"accounting", "purchases", "suppliers"} | (set() if write else {"reports"})
+    if party_type == "customer":
+        return {"accounting", "sales", "customers", "services"} | (set() if write else {"reports"})
+    return set()
+
+def allowed_party_types(user, write=False):
+    pages = set(effective_permissions(user)["pages"])
+    return [t for t in ("customer", "supplier") if pages & _party_pages(t, write)]
+
+def api_allowed(c, u, method, parts, body, qs):
+    pages = set(effective_permissions(u)["pages"])
+    has = lambda *p: bool(pages & set(p))
+    ep = parts[1] if len(parts) > 1 else ""
+    read = method == "GET"
+    stock_pages = ("products", "warehouse", "purchases")
+    if ep in ("products", "units"):
+        if read: return True
+        if method == "DELETE" and ep == "products": return has("products", "warehouse")
+        return has(*stock_pages)
+    if ep == "suppliers":
+        return has("suppliers", "purchases", "accounting") if read else has("suppliers", "purchases")
+    if ep == "customers":
+        if read: return True
+        if method == "POST": return has("customers", "pos", "sales", "quotes", "services")
+        return has("customers")
+    if ep in ("purchases", "purchase_returns", "purchase_return"):
+        return has("purchases")
+    if ep == "sales":
+        if read: return has("pos", "sales", "accounting", "reports", "dashboard", "customers")
+        if method == "POST": return has("pos", "sales")
+        return has("sales")                      # تعديل وحذف الفواتير
+    if ep in ("sale_return", "sale_return_items"):
+        return has("pos", "sales")
+    if ep in ("expenses", "expense_categories", "recurring_expenses"):
+        return has("expenses", "reports", "dashboard", "accounting") if read else has("expenses")
+    if ep == "employees":
+        return has("expenses", "services") if read else has("expenses")
+    if ep in ("salary_advances", "payroll"):
+        return has("expenses")
+    if ep == "service_orders":
+        return has("services", "accounting", "reports", "customers", "dashboard") if read else has("services")
+    if ep == "quotes":
+        return has("quotes")
+    if ep == "dashboard":
+        return has("dashboard", "reports")
+    if ep == "reports":
+        kind = parts[2] if len(parts) > 2 else ""
+        if kind == "supplier": return has("accounting", "reports", "suppliers")
+        if kind == "customer": return has("accounting", "reports", "customers")
+        return has("accounting", "reports")
+    if ep == "payments_summary":
+        return qs.get("party_type", [""])[0] in allowed_party_types(u)
+    if ep == "pay_account":
+        return body.get("party_type") in allowed_party_types(u, write=True)
+    if ep == "payments":
+        if read:
+            return bool(allowed_party_types(u))   # النتائج تُصفّى حسب نوع الطرف
+        if method == "POST" and len(parts) == 2:
+            rt = body.get("ref_type")
+            expected = {"sale": "customer", "service": "customer", "purchase": "supplier"}.get(rt)
+            if expected and body.get("party_type") != expected: return False
+            return body.get("party_type") in allowed_party_types(u, write=True)
+        pay = PaymentsDAO.get_by_id(c, parts[2]) if len(parts) > 2 else None
+        if not pay: return bool(allowed_party_types(u, write=True))
+        return pay["party_type"] in allowed_party_types(u, write=True)
+    return True     # المسارات الأخرى لها فحصها الخاص
+
 #  DAO Classes (Data Access Objects)
 # ══════════════════════════════════════════════
+CANCELLED = "ملغى"     # حالة طلب الخدمة الملغى: لا أجرة ولا قطع
+
+class StockError(Exception):
+    pass
+
+def is_return_invoice(inv):
+    return inv.get("status") == "مردود" or (inv.get("total") or 0) < 0
+
+def has_returns(c, ref_type, ref_id):
+    table = "sales" if ref_type == "sale" else "purchases"
+    if c.execute(f"SELECT 1 FROM {table} WHERE status='مردود' AND notes LIKE ? LIMIT 1",
+                 (f"مردود من فاتورة #{ref_id} -%",)).fetchone():
+        return True
+    other = "warranty_claims WHERE sale_id=?" if ref_type == "sale" else "purchase_returns WHERE purchase_id=?"
+    return bool(c.execute(f"SELECT 1 FROM {other} LIMIT 1", (ref_id,)).fetchone())
+
+def invoice_lock_reason(c, ref_type, inv, deleting):
+    """سبب منع تعديل/حذف فاتورة، أو None إن كان مسموحًا."""
+    verb = "حذف" if deleting else "تعديل"
+    if is_return_invoice(inv):
+        return f"لا يمكن {verb} فاتورة مردود: ذلك يُفسد المخزون والحسابات"
+    if has_returns(c, ref_type, inv["id"]):
+        return f"لا يمكن {verb} فاتورة لها مردود أو مطالبة كفالة"
+    if deleting and PaymentsDAO.has_payments(c, ref_type, inv["id"]):
+        return "لا يمكن حذف فاتورة لها دفعات مسجلة — احذف دفعاتها أولًا"
+    return None
+
+def add_purchase_serial(c, product_id, serial, purchase_id):
+    unit = ProductUnitsDAO.get_by_serial(c, serial)
+    if unit:
+        # وحدة بيعت من هذه الفاتورة نفسها تبقى كما هي عند تعديلها
+        if str(unit["purchase_id"]) == str(purchase_id) and str(unit["product_id"]) == str(product_id) and unit["status"] != "in_stock":
+            return
+        raise StockError(f"السيريال {serial} مسجَّل مسبقًا")
+    ProductUnitsDAO.create(c, product_id, serial, "in_stock", purchase_id)
+
+def split_serials(items):
+    """عند تكرار المنتج في أكثر من سطر تُوزَّع سيريالاته على السطور حسب كمياتها، ولا تتكرر."""
+    groups = {}
+    for it in items:
+        groups.setdefault(it["product_id"], []).append(it)
+    for lines in groups.values():
+        if len(lines) < 2 or not lines[0].get("serials_str"): continue
+        rest = lines[0]["serials_str"].split(",")
+        for n, it in enumerate(lines):
+            take = len(rest) if n == len(lines) - 1 else int(it["qty"])
+            it["serials_str"] = ",".join(rest[:take]) or None
+            rest = rest[take:]
+    return items
+
+def items_error(items):
+    """كمية موجبة وسعر وخصم غير سالبين لكل صنف."""
+    for i in items:
+        try:
+            ok = float(i.get("qty", 1)) > 0 and float(i.get("price", 0) or 0) >= 0 and float(i.get("discount", 0) or 0) >= 0
+        except (TypeError, ValueError):
+            ok = False
+        if not ok:
+            return "الكمية يجب أن تكون أكبر من صفر، والسعر والخصم غير سالبين"
+    return None
+
 class BaseDAO:
     @staticmethod
     def rows(cur): return [dict(r) for r in cur.fetchall()]
@@ -763,10 +992,16 @@ class ProductsDAO(BaseDAO):
 
     @staticmethod
     def update_stock(c, pid, delta):
+        """تغيير المخزون. أي خصم يتجاوز المتوفر يُرفض وتُلغى العملية كلها."""
         if delta >= 0:
             c.execute("UPDATE products SET stock=stock+? WHERE id=?", (delta, pid))
-        else:
-            c.execute("UPDATE products SET stock=MAX(0,stock-?) WHERE id=?", (abs(delta), pid))
+            return
+        # الشرط داخل UPDATE نفسه يمنع بيع القطعة مرتين من طلبين متزامنين
+        cur = c.execute("UPDATE products SET stock=stock-? WHERE id=? AND stock>=?", (-delta, pid, -delta))
+        if cur.rowcount == 0:
+            p = BaseDAO.row1(c.execute("SELECT name,stock FROM products WHERE id=?", (pid,)))
+            if p:
+                raise StockError(f"المخزون غير كافٍ للمنتج «{p['name']}»: المتوفر {p['stock']} والمطلوب {-delta}")
 
 class ProductUnitsDAO(BaseDAO):
     @staticmethod
@@ -795,8 +1030,10 @@ class ProductUnitsDAO(BaseDAO):
         c.execute("UPDATE product_units SET status='in_stock', sale_id=NULL WHERE id=?", (uid,))
     @staticmethod
     def mark_sold_by_serial(c, serial, product_id, sale_id):
-        c.execute("UPDATE product_units SET status='sold', sale_id=? WHERE serial=? AND product_id=?",
-                  (sale_id, serial, product_id))
+        cur = c.execute("UPDATE product_units SET status='sold', sale_id=? WHERE serial=? AND product_id=? AND status='in_stock'",
+                        (sale_id, serial, product_id))
+        if cur.rowcount == 0:
+            raise StockError(f"السيريال {serial} غير متاح للبيع")
     @staticmethod
     def unsold_by_sale(c, sale_id):
         c.execute("UPDATE product_units SET status='in_stock', sale_id=NULL WHERE sale_id=?", (sale_id,))
@@ -835,17 +1072,17 @@ class PurchasesDAO(BaseDAO):
         ps = BaseDAO.rows(c.execute("SELECT * FROM purchases ORDER BY id DESC"))
         for p in ps:
             p["items"] = PurchasesDAO.get_items(c, p["id"])
-        return ps
+        return PaymentsDAO.attach_settlement(c, "purchase", ps)
     @staticmethod
     def get_by_id(c, pid):
         return BaseDAO.row1(c.execute("SELECT * FROM purchases WHERE id=?", (pid,)))
     @staticmethod
     def get_items(c, pid):
-        return BaseDAO.rows(c.execute(
+        return split_serials(BaseDAO.rows(c.execute(
             "SELECT pi.*, pr.name as product_name, pr.barcode, pr.unit, pr.track_serial, "
             "(SELECT GROUP_CONCAT(pu.serial) FROM product_units pu WHERE pu.purchase_id=pi.purchase_id AND pu.product_id=pi.product_id) AS serials_str "
             "FROM purchase_items pi LEFT JOIN products pr ON pr.id=pi.product_id "
-            "WHERE pi.purchase_id=?", (pid,)))
+            "WHERE pi.purchase_id=?", (pid,))))
     @staticmethod
     def create(c, supplier_id, date, status, notes, total):
         cur = c.execute(
@@ -877,7 +1114,7 @@ class SalesDAO(BaseDAO):
         ss = BaseDAO.rows(c.execute("SELECT * FROM sales ORDER BY id DESC"))
         for s in ss:
             s["items"] = SalesDAO.get_items(c, s["id"])
-        return ss
+        return PaymentsDAO.attach_settlement(c, "sale", ss)
     @staticmethod
     def get_by_id(c, sid):
         s = BaseDAO.row1(c.execute("SELECT * FROM sales WHERE id=?", (sid,)))
@@ -886,11 +1123,11 @@ class SalesDAO(BaseDAO):
         return s
     @staticmethod
     def get_items(c, sid):
-        return BaseDAO.rows(c.execute(
+        return split_serials(BaseDAO.rows(c.execute(
             "SELECT si.*, pr.name as product_name, pr.barcode, pr.unit, pr.track_serial, "
             "(SELECT GROUP_CONCAT(pu.serial) FROM product_units pu WHERE pu.sale_id=si.sale_id AND pu.product_id=si.product_id) AS serials_str "
             "FROM sale_items si LEFT JOIN products pr ON pr.id=si.product_id "
-            "WHERE si.sale_id=?", (sid,)))
+            "WHERE si.sale_id=?", (sid,))))
     @staticmethod
     def create(c, customer_id, date, status, pay_method, notes, total, discount=0):
         cur = c.execute(
@@ -962,24 +1199,30 @@ class PurchaseReturnsDAO(BaseDAO):
         c.execute("INSERT INTO purchase_return_items(return_id,product_id,qty,price) VALUES(?,?,?,?)",
                   (rid, product_id, qty, price))
 
+# الدفعة «الفعّالة» هي التي تُحتسب ضمن المدفوع: ليست شيكًا مرتجعًا،
+# وليست شيكًا مظهَّرًا ارتدّ لدى المورد.
+_BOUNCED_SQL = ("(COALESCE(payments.cheque_status,'')='مرتجع' OR (COALESCE(payments.endorsed_to,0)>0 AND EXISTS("
+                "SELECT 1 FROM payments e WHERE e.id=payments.endorsed_to AND e.cheque_status='مرتجع')))")
+_PAY_COLS = "payments.*, " + _BOUNCED_SQL + " AS bounced"
+
 class PaymentsDAO(BaseDAO):
     @staticmethod
     def get_by_ref(c, ref_type, ref_id):
         return BaseDAO.rows(c.execute(
-            "SELECT * FROM payments WHERE ref_type=? AND ref_id=? ORDER BY date DESC",
+            f"SELECT {_PAY_COLS} FROM payments WHERE ref_type=? AND ref_id=? ORDER BY date DESC",
             (ref_type, int(ref_id))))
     @staticmethod
     def get_by_party(c, party_type, party_id):
         return BaseDAO.rows(c.execute(
-            "SELECT * FROM payments WHERE party_type=? AND party_id=? ORDER BY date DESC",
+            f"SELECT {_PAY_COLS} FROM payments WHERE party_type=? AND party_id=? ORDER BY date DESC",
             (party_type, int(party_id))))
     @staticmethod
     def get_all_by_ref_type(c, ref_type):
         return BaseDAO.rows(c.execute(
-            "SELECT * FROM payments WHERE ref_type=? ORDER BY date DESC", (ref_type,)))
+            f"SELECT {_PAY_COLS} FROM payments WHERE ref_type=? ORDER BY date DESC", (ref_type,)))
     @staticmethod
-    def list_recent(c, limit=100):
-        return BaseDAO.rows(c.execute("SELECT * FROM payments ORDER BY id DESC LIMIT ?", (limit,)))
+    def list_all(c):
+        return BaseDAO.rows(c.execute(f"SELECT {_PAY_COLS} FROM payments ORDER BY id DESC"))
     @staticmethod
     def get_by_id(c, pid):
         return BaseDAO.row1(c.execute("SELECT * FROM payments WHERE id=?", (pid,)))
@@ -1017,11 +1260,45 @@ class PaymentsDAO(BaseDAO):
         c.execute("DELETE FROM payments WHERE id=?", (pid,))
     @staticmethod
     def total_by_ref(c, ref_type, ref_id):
-        return c.execute("SELECT COALESCE(SUM(amount),0) FROM payments WHERE ref_type=? AND ref_id=?",
+        return c.execute("SELECT COALESCE(SUM(amount),0) FROM payments WHERE ref_type=? AND ref_id=? AND NOT " + _BOUNCED_SQL,
                          (ref_type, ref_id)).fetchone()[0]
     @staticmethod
+    def has_payments(c, ref_type, ref_id):
+        return bool(c.execute("SELECT 1 FROM payments WHERE ref_type=? AND ref_id=? LIMIT 1",
+                              (ref_type, ref_id)).fetchone())
+    @staticmethod
+    def settlement(c, ref_type, inv, totals=None):
+        """المصدر الوحيد لحساب (المدفوع، المتبقي، مسدّدة نقدًا) لأي فاتورة أو طلب خدمة.
+        فاتورة حالتها «مدفوع» ولا سجلّ دفعات لها = سُدِّدت وقت إصدارها.
+        totals: قاموس {(ref_type, ref_id): مجموع فعّال} محسوب مسبقًا للقوائم."""
+        is_service = ref_type == "service"
+        total = (inv.get("service_fee") if is_service else inv.get("total")) or 0
+        if is_service and inv.get("status") == CANCELLED:
+            total = 0
+        status = inv.get("payment_status") if is_service else inv.get("status")
+        if not is_service and (total < 0 or status == "مردود"):
+            return 0, 0, False
+        if totals is None:
+            recorded = PaymentsDAO.has_payments(c, ref_type, inv["id"])
+            paid = PaymentsDAO.total_by_ref(c, ref_type, inv["id"])
+        else:
+            recorded = (ref_type, inv["id"]) in totals
+            paid = totals.get((ref_type, inv["id"]), 0)
+        if status == "مدفوع" and not recorded:
+            return total, 0, True
+        return round(paid, 4), round(max(0, total - paid), 4), False
+    @staticmethod
+    def attach_settlement(c, ref_type, invoices):
+        """يضيف paid / remaining / cash_settled لكل فاتورة في القائمة (باستعلام واحد)."""
+        totals = {(ref_type, r[0]): r[1] for r in c.execute(
+            "SELECT ref_id, COALESCE(SUM(CASE WHEN " + _BOUNCED_SQL + " THEN 0 ELSE amount END),0) "
+            "FROM payments WHERE ref_type=? GROUP BY ref_id", (ref_type,))}
+        for inv in invoices:
+            inv["paid"], inv["remaining"], inv["cash_settled"] = PaymentsDAO.settlement(c, ref_type, inv, totals)
+        return invoices
+    @staticmethod
     def total_by_party_account(c, party_type, party_id):
-        return c.execute("SELECT COALESCE(SUM(amount),0) FROM payments WHERE ref_type='account' AND party_type=? AND party_id=?",
+        return c.execute("SELECT COALESCE(SUM(amount),0) FROM payments WHERE ref_type='account' AND party_type=? AND party_id=? AND NOT " + _BOUNCED_SQL,
                          (party_type, party_id)).fetchone()[0]
     @staticmethod
     def update_invoice_status(c, ref_type, ref_id):
@@ -1228,7 +1505,7 @@ class ServiceOrdersDAO(BaseDAO):
             "ORDER BY so.id DESC"))
         for r in rows_s:
             r["parts"] = ServiceOrdersDAO.get_parts(c, r["id"])
-        return rows_s
+        return PaymentsDAO.attach_settlement(c, "service", rows_s)
     @staticmethod
     def get_by_id(c, sid):
         r = BaseDAO.row1(c.execute(
@@ -1361,15 +1638,29 @@ class DashboardDAO(BaseDAO):
             threshold = 20
         ts = c.execute("SELECT COALESCE(SUM(total),0) FROM sales").fetchone()[0]
         tp = c.execute("SELECT COALESCE(SUM(total),0) FROM purchases").fetchone()[0]
-        te = ExpensesDAO.total_between(c)
-        tsf = c.execute("SELECT COALESCE(SUM(service_fee),0) FROM service_orders").fetchone()[0]
-        tspc = c.execute("SELECT COALESCE(SUM(parts_cost),0) FROM service_orders").fetchone()[0]
+        # تكلفة البضاعة المباعة وقت البيع (المردود يعكسها)
+        cogs = c.execute(
+            "SELECT COALESCE(SUM(si.qty * COALESCE(si.cost_price, p.buy_price, 0) * "
+            "CASE WHEN s.status='مردود' OR s.total<0 THEN -1 ELSE 1 END),0) "
+            "FROM sale_items si JOIN sales s ON s.id=si.sale_id LEFT JOIN products p ON p.id=si.product_id").fetchone()[0]
+        # خسارة الكفالة: قطع معيبة أو بديلة خرجت من المخزون ولم تعد إليه
+        warranty = c.execute(
+            "SELECT COALESCE(SUM(w.qty * COALESCE("
+            "(SELECT si.cost_price FROM sale_items si WHERE si.sale_id=w.sale_id AND si.product_id=w.product_id "
+            "AND si.cost_price IS NOT NULL LIMIT 1), p.buy_price, 0)),0) "
+            "FROM warranty_claims w LEFT JOIN products p ON p.id=w.product_id WHERE w.status<>'عاد للمخزون'").fetchone()[0]
+        advances = c.execute("SELECT COALESCE(SUM(amount),0) FROM salary_advances").fetchone()[0]
+        # مصروف الراتب المسجَّل هو الصافي بعد السلف، فتُضاف السلف إلى المصاريف
+        te = ExpensesDAO.total_between(c) + advances
+        tsf = c.execute("SELECT COALESCE(SUM(service_fee),0) FROM service_orders WHERE COALESCE(status,'')<>?", (CANCELLED,)).fetchone()[0]
+        tspc = c.execute("SELECT COALESCE(SUM(parts_cost),0) FROM service_orders WHERE COALESCE(status,'')<>?", (CANCELLED,)).fetchone()[0]
         lw = c.execute("SELECT COUNT(*) FROM products WHERE stock<?", (threshold,)).fetchone()[0]
         rs = BaseDAO.rows(c.execute("SELECT * FROM sales ORDER BY id DESC LIMIT 6"))
         lp = BaseDAO.rows(c.execute("SELECT * FROM products WHERE stock<? ORDER BY stock LIMIT 7", (threshold,)))
         return {"total_sales": ts, "total_purchases": tp, "total_expenses": te,
                 "total_services": tsf, "total_services_cost": tspc,
-                "profit": ts - tp - te + tsf - tspc,
+                "total_cogs": cogs, "warranty_loss": warranty, "total_advances": advances,
+                "profit": round(ts - cogs - warranty - te + tsf - tspc, 2),
                 "low_stock_count": lw, "recent_sales": rs, "low_products": lp}
 
 class BackupDAO(BaseDAO):
@@ -1395,12 +1686,31 @@ class BackupDAO(BaseDAO):
         with open(fpath, "rb") as f:
             b64 = base64.b64encode(f.read()).decode()
         # حذف النسخ القديمة إن تجاوزت 10
-        all_bk = sorted([x for x in os.listdir(BACKUP_DIR) if x.endswith(".db")])
-        while len(all_bk) > 10:
-            try: os.remove(os.path.join(BACKUP_DIR, all_bk.pop(0)))
-            except: pass
+        BackupDAO.prune()
         return {"name": fname, "size_kb": round(size/1024, 1),
                 "date": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "data": b64}
+    @staticmethod
+    def prune():
+        """يبقي أحدث 10 نسخ يدوية وأحدث 5 نسخ سابقة للاستعادة، حسب تاريخ الملف."""
+        for prefix, keep in (("backup_", 10), ("before_restore_", 5)):
+            found = [os.path.join(BACKUP_DIR, x) for x in os.listdir(BACKUP_DIR) if x.startswith(prefix) and x.endswith(".db")]
+            for old in sorted(found, key=os.path.getmtime, reverse=True)[keep:]:
+                try: os.remove(old)
+                except OSError: pass
+    @staticmethod
+    def is_valid(path):
+        """قاعدة سليمة تخص هذا البرنامج وفيها مدير واحد على الأقل."""
+        try:
+            db = sqlite3.connect(path)
+            try:
+                if db.execute("PRAGMA integrity_check").fetchone()[0] != "ok": return False
+                names = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if not {"users", "products", "sales", "purchases", "payments", "settings"} <= names: return False
+                return db.execute("SELECT COUNT(*) FROM users WHERE role='admin'").fetchone()[0] > 0
+            finally:
+                db.close()
+        except sqlite3.Error:
+            return False
     @staticmethod
     def download(fname):
         fname = os.path.basename(fname)
@@ -1422,7 +1732,7 @@ class BackupDAO(BaseDAO):
     def restore_from_file(fname):
         fname = os.path.basename(fname)
         fpath = os.path.join(BACKUP_DIR, fname)
-        if not os.path.exists(fpath): return None
+        if not os.path.exists(fpath) or not BackupDAO.is_valid(fpath): return None
         # نسخة احتياطية تلقائية قبل الاستعادة
         now = datetime.now().strftime("%Y%m%d_%H%M%S")
         auto = os.path.join(BACKUP_DIR, f"before_restore_{now}.db")
@@ -1433,6 +1743,8 @@ class BackupDAO(BaseDAO):
         src_c = sqlite3.connect(fpath)
         dst_c = sqlite3.connect(DB_PATH)
         src_c.backup(dst_c); dst_c.close(); src_c.close()
+        init_db()            # تحديث بنية القاعدة المستعادة وتنقيتها
+        BackupDAO.prune()
         return os.path.basename(auto)
     @staticmethod
     def restore_from_data(b64_data):
@@ -1442,13 +1754,9 @@ class BackupDAO(BaseDAO):
             return None
         tmp = os.path.join(BACKUP_DIR, "_tmp_restore.db")
         with open(tmp, "wb") as f: f.write(db_bytes)
-        try:
-            chk = sqlite3.connect(tmp)
-            chk.execute("SELECT name FROM sqlite_master LIMIT 1")
-            chk.close()
-        except Exception:
+        if not BackupDAO.is_valid(tmp):
             try: os.remove(tmp)
-            except: pass
+            except OSError: pass
             return None
         # نسخة احتياطية تلقائية
         now = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -1461,7 +1769,9 @@ class BackupDAO(BaseDAO):
         dst_c = sqlite3.connect(DB_PATH)
         src_c.backup(dst_c); dst_c.close(); src_c.close()
         try: os.remove(tmp)
-        except: pass
+        except OSError: pass
+        init_db()
+        BackupDAO.prune()
         return os.path.basename(auto)
 
 class ReportsDAO(BaseDAO):
@@ -1472,9 +1782,12 @@ class ReportsDAO(BaseDAO):
         الفاتورة بحالة «مدفوع» ولا دفعات مسجّلة لها تُعدّ مسدّدة وقت إصدارها (لا تزيد الرصيد)."""
         is_cust = party_type == "customer"
         pays = BaseDAO.rows(c.execute(
-            "SELECT id, ref_type, ref_id, amount, method, date FROM payments WHERE party_type=? AND party_id=?",
+            "SELECT id, ref_type, ref_id, amount, method, date FROM payments WHERE party_type=? AND party_id=? AND NOT " + _BOUNCED_SQL,
             (party_type, pid)))
         by_ref = {}
+        # فاتورة لها سجلّ دفعات (حتى لو ارتدّت) لا تُعدّ مسدّدة نقدًا
+        recorded = {(r[0], r[1]) for r in c.execute(
+            "SELECT ref_type, ref_id FROM payments WHERE party_type=? AND party_id=?", (party_type, pid))}
         for pay in pays:
             by_ref[(pay["ref_type"], pay["ref_id"])] = by_ref.get((pay["ref_type"], pay["ref_id"]), 0) + (pay["amount"] or 0)
         entries = []
@@ -1489,13 +1802,13 @@ class ReportsDAO(BaseDAO):
                 if tot < 0 or r["status"] == "مردود":
                     add(r["date"], 0, "sale", r["id"], f"مردود مبيعات #{r['id']}", 0, abs(tot))
                 else:
-                    settled = max(0, tot - by_ref.get(("sale", r["id"]), 0)) if r["status"] == "مدفوع" else 0
+                    settled = tot if r["status"] == "مدفوع" and ("sale", r["id"]) not in recorded else 0
                     add(r["date"], 0, "sale", r["id"], f"فاتورة بيع #{r['id']}" + (" (مدفوعة)" if settled else ""), tot, settled)
             for r in BaseDAO.rows(c.execute(
                     "SELECT id,received_date AS date,service_fee,payment_status FROM service_orders "
-                    "WHERE CAST(customer_id AS INTEGER)=?", (pid,))):
+                    "WHERE CAST(customer_id AS INTEGER)=? AND COALESCE(status,'')<>?", (pid, CANCELLED))):
                 fee = r["service_fee"] or 0
-                settled = max(0, fee - by_ref.get(("service", r["id"]), 0)) if r["payment_status"] == "مدفوع" else 0
+                settled = fee if r["payment_status"] == "مدفوع" and ("service", r["id"]) not in recorded else 0
                 add(r["date"], 0, "service", r["id"], f"خدمة #{r['id']}" + (" (مدفوعة)" if settled else ""), fee, settled)
         else:
             for r in BaseDAO.rows(c.execute(
@@ -1504,7 +1817,7 @@ class ReportsDAO(BaseDAO):
                 if tot < 0 or r["status"] == "مردود":
                     add(r["date"], 0, "purchase", r["id"], f"مردود مشتريات #{r['id']}", 0, abs(tot))
                 else:
-                    settled = max(0, tot - by_ref.get(("purchase", r["id"]), 0)) if r["status"] == "مدفوع" else 0
+                    settled = tot if r["status"] == "مدفوع" and ("purchase", r["id"]) not in recorded else 0
                     add(r["date"], 0, "purchase", r["id"], f"فاتورة شراء #{r['id']}" + (" (مدفوعة)" if settled else ""), tot, settled)
         names = {"account": "دفعة على الحساب", "sale": "دفعة على فاتورة بيع", "service": "دفعة على خدمة", "purchase": "دفعة على فاتورة شراء"}
         for pay in pays:
@@ -1547,9 +1860,8 @@ class ReportsDAO(BaseDAO):
         for p in ps:
             p["items"] = PurchasesDAO.get_items(c, p["id"])
             p["payments"] = PaymentsDAO.get_by_ref(c, "purchase", p["id"])
-            p["paid"] = sum(pay["amount"] for pay in p["payments"])
             # فاتورة مردود المشتريات ليست مستحقًا للمورد (بل تُخصم منه): متبقيها صفر
-            p["remaining"] = 0 if (p["total"] < 0 or p["status"] == "مردود") else max(0, p["total"] - p["paid"])
+            p["paid"], p["remaining"], p["cash_settled"] = PaymentsDAO.settlement(c, "purchase", p)
         total_sup = sum(p["total"] for p in ps)
         total_paid = sum(p["paid"] for p in ps)
         total_remain_inv = sum(p["remaining"] for p in ps)
@@ -1578,17 +1890,16 @@ class ReportsDAO(BaseDAO):
         for s in ss:
             s["items"] = SalesDAO.get_items(c, s["id"])
             s["payments"] = PaymentsDAO.get_by_ref(c, "sale", s["id"])
-            s["paid"] = sum(pay["amount"] for pay in s["payments"])
             # فاتورة المردود ليست دَينًا على الزبون (بل تخصم منه): متبقيها صفر لا abs(الإجمالي)
-            s["remaining"] = 0 if (s["total"] < 0 or s["status"] == "مردود") else max(0, s["total"] - s["paid"])
+            s["paid"], s["remaining"], s["cash_settled"] = PaymentsDAO.settlement(c, "sale", s)
         sos = BaseDAO.rows(c.execute(
             "SELECT * FROM service_orders WHERE CAST(customer_id AS INTEGER)=? AND received_date>=? AND received_date<=? ORDER BY received_date",
             (cust_id, date_from, date_to)))
         for so in sos:
+            if so["status"] == CANCELLED: so["service_fee"] = 0
             so["parts"] = ServiceOrdersDAO.get_parts(c, so["id"])
             so["payments"] = PaymentsDAO.get_by_ref(c, "service", so["id"])
-            so["paid"] = sum(pay["amount"] for pay in so["payments"])
-            so["remaining"] = max(0, abs(so["service_fee"]) - so["paid"])
+            so["paid"], so["remaining"], so["cash_settled"] = PaymentsDAO.settlement(c, "service", so)
         # قائمة موحدة تجمع فواتير البيع وطلبات الخدمة مرتبة زمنياً — بدل عرضهم منفصلين
         transactions = []
         for s in ss:
@@ -1681,8 +1992,7 @@ class ReportsDAO(BaseDAO):
                     total_inv += -abs(inv["total"])
                     result.append({**inv, "paid": 0, "remaining": 0, "ref_type": "purchase"})
                     continue
-                paid = PaymentsDAO.total_by_ref(c, "purchase", inv["id"])
-                remaining = inv["total"] - paid
+                paid, remaining, _ = PaymentsDAO.settlement(c, "purchase", inv)
                 total_inv += inv["total"]; total_paid_invoices += paid
                 result.append({**inv, "paid": paid, "remaining": remaining, "ref_type": "purchase"})
         else:
@@ -1695,16 +2005,14 @@ class ReportsDAO(BaseDAO):
                     total_inv += inv["total"] if inv["total"] < 0 else -inv["total"]
                     result.append({**inv, "paid": 0, "remaining": 0, "ref_type": "sale"})
                     continue
-                paid = PaymentsDAO.total_by_ref(c, "sale", inv["id"])
-                remaining = inv["total"] - paid
+                paid, remaining, _ = PaymentsDAO.settlement(c, "sale", inv)
                 total_inv += inv["total"]; total_paid_invoices += paid
                 result.append({**inv, "paid": paid, "remaining": remaining, "ref_type": "sale"})
             svcs = BaseDAO.rows(c.execute(
                 "SELECT * FROM service_orders WHERE CAST(customer_id AS INTEGER)=?", (party_id,)))
             for so in svcs:
-                paid = PaymentsDAO.total_by_ref(c, "service", so["id"])
-                fee = abs(so["service_fee"])
-                remaining = fee - paid
+                paid, remaining, _ = PaymentsDAO.settlement(c, "service", so)
+                fee = 0 if so["status"] == CANCELLED else abs(so["service_fee"])
                 total_inv += fee; total_paid_invoices += paid
                 result.append({**so, "total": fee, "date": so["received_date"], "status": so["payment_status"],
                                 "paid": paid, "remaining": remaining, "ref_type": "service"})
@@ -1771,7 +2079,27 @@ def _sale_return_core(c, orig_sale, sid, items, notes, date):
                 ProductUnitsDAO.mark_in_stock_by_serial(c, sn)
     return ret_id, None
 
+_write_lock = threading.Lock()   # عمليات الكتابة تُنفَّذ واحدة تلو الأخرى
+
 def handle_api(method, path, body, req):
+    _tls.conns = []
+    lock = method != "GET" and "/auth/login" not in path
+    if lock: _write_lock.acquire()
+    try:
+        if not isinstance(body, dict):
+            return 400, {"detail": "صيغة الطلب غير صحيحة"}
+        return _route_api(method, path, clean_input(body), req)
+    except (StockError, InputError) as e:
+        return 400, {"detail": str(e)}
+    except sqlite3.IntegrityError:
+        return 400, {"detail": "لا يمكن إتمام العملية: السجل مرتبط بعمليات أخرى، أو إحدى قيمه مكررة أو غير موجودة"}
+    finally:
+        for conn in _tls.conns:      # الإغلاق يلغي أي تغيير لم يُحفظ
+            conn.close()
+        _tls.conns = []
+        if lock: _write_lock.release()
+
+def _route_api(method, path, body, req):
     parsed = urlparse(path)
     parts  = parsed.path.strip("/").split("/")
     qs     = parse_qs(parsed.query)
@@ -1801,6 +2129,8 @@ def handle_api(method, path, body, req):
             user["password"] = new_hash
             user["salt"] = salt
             c.commit()
+        must_change = 1 if p == "admin123" else 0
+        c.execute("UPDATE users SET must_change=? WHERE id=?", (must_change, user["id"]))
         # إنشاء token جلسة عشوائي مع حذف القديمة
         token = secrets.token_hex(32)
         SessionsDAO.delete_by_user(c, user["id"])
@@ -1810,7 +2140,7 @@ def handle_api(method, path, body, req):
         return 200, {"access_token": token, "token_type": "bearer",
                      "user": {"id":user["id"],"username":user["username"],
                               "full_name":user["full_name"],"role":user["role"],"is_active":1,
-                              "permissions": effective_permissions(user)}}
+                              "permissions": effective_permissions(user), "must_change": must_change}}
 
     if len(parts) >= 3 and parts[1] == "auth" and parts[2] == "logout":
         auth = req.headers.get("Authorization", "")
@@ -1825,7 +2155,7 @@ def handle_api(method, path, body, req):
         if not u: return 401, {"detail":"غير مصرح"}
         return 200, {"id":u["id"],"username":u["username"],
                      "full_name":u["full_name"],"role":u["role"],"is_active":1,
-                     "permissions": effective_permissions(u)}
+                     "permissions": effective_permissions(u), "must_change": u.get("must_change") or 0}
 
     # ── AUTH change-password (self) ──
     if len(parts) >= 3 and parts[1] == "auth" and parts[2] == "change-password":
@@ -1835,19 +2165,27 @@ def handle_api(method, path, body, req):
         new_pw  = body.get("new_password","")
         if not new_pw or len(new_pw) < 4:
             return 400, {"detail":"كلمة المرور يجب أن تكون 4 أحرف على الأقل"}
+        if new_pw == "admin123" or new_pw == old_pw:
+            return 400, {"detail":"اختر كلمة مرور جديدة مختلفة عن الافتراضية والحالية"}
         if not verify_password(old_pw, u.get("salt",""), u["password"]):
             return 400, {"detail":"كلمة المرور الحالية غير صحيحة"}
         c = get_db()
         salt, new_hash = hash_password(new_pw)
         UsersDAO.update_password(c, u["id"], new_hash, salt)
+        c.execute("UPDATE users SET must_change=0 WHERE id=?", (u["id"],))
         SessionsDAO.delete_by_user(c, u["id"])
         c.commit(); c.close()
         return 200, {"detail":"تم تغيير كلمة المرور بنجاح — سيتم تسجيل الخروج، يرجى تسجيل الدخول مرة أخرى"}
 
     u = check_auth(req)
     if not u: return 401, {"detail":"غير مصرح"}
+    if u.get("must_change"):
+        if not (len(parts) > 1 and parts[1] == "settings" and method == "GET"):
+            return 403, {"detail": "يجب تغيير كلمة المرور الافتراضية أولًا"}
     c = get_db()
     ep = parts[1] if len(parts) > 1 else ""
+    if not api_allowed(c, u, method, parts, body, qs):
+        c.close(); return 403, {"detail": "غير مصرح — لا تملك صلاحية هذه العملية"}
 
     # ── USERS (admin only) ──
     if ep == "users":
@@ -1952,7 +2290,7 @@ def handle_api(method, path, body, req):
         if fname:
             auto = BackupDAO.restore_from_file(fname)
             if not auto:
-                return 404, {"detail":"الملف غير موجود"}
+                return 400, {"detail":"الملف غير موجود أو ليس نسخة صالحة"}
             return 200, {"ok": True, "auto_backup": auto}
         elif b64:
             auto = BackupDAO.restore_from_data(b64)
@@ -1964,8 +2302,6 @@ def handle_api(method, path, body, req):
 
     # ── SUPPLIERS ──
     if ep == "suppliers":
-        if not user_can_page(u, "suppliers"):
-            c.close(); return 403, {"detail":"غير مصرح — لا تملك صلاحية الوصول لبيانات الموردين"}
         if method=="GET" and len(parts)==2:
             r = SuppliersDAO.list(c); c.close(); return 200,r
         if method=="POST":
@@ -1975,6 +2311,8 @@ def handle_api(method, path, body, req):
             SuppliersDAO.update(c, int(parts[2]), body); c.commit()
             r = SuppliersDAO.get_by_id(c, int(parts[2])); c.close(); return 200,r
         if method=="DELETE" and len(parts)==3:
+            if c.execute("SELECT 1 FROM payments WHERE party_type='supplier' AND party_id=? LIMIT 1", (int(parts[2]),)).fetchone():
+                c.close(); return 400, {"detail": "لا يمكن الحذف: توجد دفعات مسجلة باسمه"}
             SuppliersDAO.delete(c, int(parts[2])); c.commit(); c.close(); return 200,{"ok":True}
 
     # ── CUSTOMERS ──
@@ -1988,6 +2326,8 @@ def handle_api(method, path, body, req):
             CustomersDAO.update(c, int(parts[2]), body); c.commit()
             r = CustomersDAO.get_by_id(c, int(parts[2])); c.close(); return 200,r
         if method=="DELETE" and len(parts)==3:
+            if c.execute("SELECT 1 FROM payments WHERE party_type='customer' AND party_id=? LIMIT 1", (int(parts[2]),)).fetchone():
+                c.close(); return 400, {"detail": "لا يمكن الحذف: توجد دفعات مسجلة باسمه"}
             CustomersDAO.delete(c, int(parts[2])); c.commit(); c.close(); return 200,{"ok":True}
 
     # ── PRODUCTS ──
@@ -2076,6 +2416,8 @@ def handle_api(method, path, body, req):
             if not product_id or not serials:
                 c.close(); return 400, {"detail":"المنتج والسيريالات مطلوبة"}
             added, dup = [], []
+            if not ProductsDAO.get_by_id(c, product_id):
+                c.close(); return 404, {"detail": "المنتج غير موجود"}
             for s in serials:
                 try:
                     ProductUnitsDAO.create(c, product_id, s)
@@ -2104,8 +2446,6 @@ def handle_api(method, path, body, req):
             c.close(); return 200, r
         if method == "DELETE" and len(parts) == 3:
             uid = int(parts[2])
-            u = ProductUnitsDAO.get_by_serial(c, uid) or ProductsDAO.get_by_id(c, uid)
-            if not u: c.close(); return 404, {"detail":"غير موجود"}
             u_row = BaseDAO.row1(c.execute("SELECT * FROM product_units WHERE id=?", (uid,)))
             if not u_row: c.close(); return 404, {"detail":"غير موجود"}
             if u_row["status"] == "sold":
@@ -2132,6 +2472,9 @@ def handle_api(method, path, body, req):
             items = body.get("items",[])
             if not items:
                 c.close(); return 400,{"detail":"يجب إضافة صنف واحد على الأقل"}
+            bad = items_error(items) or ("حالة «مردود» تُنشأ من زر المردود فقط" if body.get("status") == "مردود" else None)
+            if bad:
+                c.close(); return 400,{"detail":bad}
             total = sum(i["qty"]*i["price"] for i in items)
             supplier_id = int(body.get("supplier_id")) if body.get("supplier_id") else None
             pid = PurchasesDAO.create(c, supplier_id, body.get("date",""), body.get("status","معلق"), body.get("notes",""), total)
@@ -2143,10 +2486,7 @@ def handle_api(method, path, body, req):
                 if ch: price_changes.append(ch)
                 serials = [s.strip() for s in i.get("serials",[]) if str(s).strip()]
                 for s in serials:
-                    try:
-                        ProductUnitsDAO.create(c, i["product_id"], s, "in_stock", pid)
-                    except sqlite3.IntegrityError:
-                        pass
+                    add_purchase_serial(c, i["product_id"], s, pid)
             c.commit()
             p = PurchasesDAO.get_by_id(c, pid)
             p["items"] = PurchasesDAO.get_items(c, pid)
@@ -2155,34 +2495,61 @@ def handle_api(method, path, body, req):
         if method=="PUT" and len(parts)==3:
             pid = int(parts[2])
             items = body.get("items", [])
+            cur_inv = PurchasesDAO.get_by_id(c, pid)
+            if not cur_inv: c.close(); return 404, {"detail":"غير موجود"}
+            bad = (invoice_lock_reason(c, "purchase", cur_inv, deleting=False) or items_error(items)
+                   or ("أضف صنفًا واحدًا على الأقل" if not items else None)
+                   or ("حالة «مردود» تُنشأ من زر المردود فقط" if body.get("status") == "مردود" else None))
+            if not bad and PaymentsDAO.has_payments(c, "purchase", pid) and str(body.get("supplier_id")) != str(cur_inv.get("supplier_id")):
+                bad = "لا يمكن تغيير المورد لفاتورة لها دفعات"
+            if bad:
+                c.close(); return 400, {"detail": bad}
             total = sum(i["qty"] * i["price"] for i in items)
+            # فحص السيريالات قبل أي تعديل: بلا تكرار، لا تخص فاتورة أخرى، والمباعة من هذه الفاتورة لا تُحذف
+            kept = {}
+            for i in items:
+                prod_i = ProductsDAO.get_by_id(c, i["product_id"])
+                if not (prod_i and prod_i.get("track_serial")): continue
+                sers = [str(x).strip() for x in i.get("serials", []) if str(x).strip()]
+                if len(set(sers)) != len(sers):
+                    c.close(); return 400, {"detail": f"سيريال مكرر ضمن المنتج {prod_i['name']}"}
+                for sn in sers:
+                    u_ = ProductUnitsDAO.get_by_serial(c, sn)
+                    if u_ and str(u_.get("purchase_id")) != str(pid):
+                        c.close(); return 400, {"detail": f"السيريال {sn} مسجَّل مسبقًا في فاتورة أخرى أو غير تابع لهذه الفاتورة"}
+                    kept.setdefault(i["product_id"], set()).add(sn)
+            for sn, pr_id in c.execute("SELECT serial, product_id FROM product_units WHERE purchase_id=? AND status!='in_stock'", (pid,)).fetchall():
+                if sn not in kept.get(pr_id, set()):
+                    c.close(); return 400, {"detail": f"السيريال {sn} مباع ولا يمكن حذفه من الفاتورة"}
             old_items = PurchasesDAO.get_items(c, pid)
-            for oi in old_items:
-                # لا نطرح أكثر من المخزون المتاح فعلياً حتى لا نأثر على مخزون آتٍ من فواتير أخرى
-                cur_p = ProductsDAO.get_by_id(c, oi["product_id"])
-                avail = cur_p["stock"] if cur_p else 0
-                reverse_qty = min(oi["qty"], avail)
-                if reverse_qty > 0:
-                    ProductsDAO.update_stock(c, oi["product_id"], -reverse_qty)
+            # المخزون يتغير بالفرق فقط (الجديد − القديم) لكل منتج؛ كان يُطرح المتاح ثم تُضاف الكمية كاملة فيتضخم المخزون
+            old_by, new_by = {}, {}
+            for oi in old_items: old_by[oi["product_id"]] = old_by.get(oi["product_id"], 0) + oi["qty"]
+            for i in items:      new_by[i["product_id"]] = new_by.get(i["product_id"], 0) + i["qty"]
+            for pr_id in set(old_by) | set(new_by):
+                delta = new_by.get(pr_id, 0) - old_by.get(pr_id, 0)
+                cur_p = ProductsDAO.get_by_id(c, pr_id)
+                if delta < 0 and cur_p and (cur_p.get("stock") or 0) + delta < 0:
+                    c.close(); return 400, {"detail": f"لا يمكن تخفيض كمية {cur_p['name']}: المخزون الحالي {cur_p.get('stock') or 0} (المباع منها لا يمكن حذفه)"}
+            for pr_id in set(old_by) | set(new_by):
+                delta = new_by.get(pr_id, 0) - old_by.get(pr_id, 0)
+                if delta: ProductsDAO.update_stock(c, pr_id, delta)
             PurchasesDAO.delete_items(c, pid)
             # إزالة الوحدات المسلسلة القديمة لهذه الفاتورة التي لم تُبَع بعد؛ الوحدات المباعة تبقى بالسجل التاريخي
-            ProductUnitsDAO.delete_by_purchase(c, pid, "in_stock")
-            ProductUnitsDAO.unpin_purchase(c, pid)
+            ProductUnitsDAO.delete_by_purchase(c, pid, "in_stock")      # المباعة تبقى مرتبطة بالفاتورة (لتتبع التكلفة والمصدر)
             supplier_id = int(body.get("supplier_id")) if body.get("supplier_id") else None
             PurchasesDAO.update(c, pid, supplier_id, body.get("date",""), body.get("status","معلق"), body.get("notes",""), total)
             price_changes = []
             for i in items:
                 PurchasesDAO.create_item(c, pid, i["product_id"], i["qty"], i["price"])
-                ProductsDAO.update_stock(c, i["product_id"], i["qty"])
                 if ProductsDAO.is_latest_purchase(c, i["product_id"], pid):
                     ch = ProductsDAO.apply_purchase_price(c, i["product_id"], i["price"])
                     if ch: price_changes.append(ch)
                 serials = [s.strip() for s in i.get("serials",[]) if str(s).strip()]
                 for s in serials:
-                    try:
-                        ProductUnitsDAO.create(c, i["product_id"], s, "in_stock", pid)
-                    except sqlite3.IntegrityError:
-                        pass
+                    add_purchase_serial(c, i["product_id"], s, pid)
+            if PaymentsDAO.has_payments(c, "purchase", pid):
+                PaymentsDAO.update_invoice_status(c, "purchase", pid)
             c.commit()
             p = PurchasesDAO.get_by_id(c, pid)
             p["items"] = PurchasesDAO.get_items(c, pid)
@@ -2190,13 +2557,15 @@ def handle_api(method, path, body, req):
             c.close(); return 200, p
         if method=="DELETE" and len(parts)==3:
             pid = int(parts[2])
-            old_items = PurchasesDAO.get_items(c, pid)
-            for oi in old_items:
-                cur_p = ProductsDAO.get_by_id(c, oi["product_id"])
-                avail = cur_p["stock"] if cur_p else 0
-                reverse_qty = min(oi["qty"], avail)
-                if reverse_qty > 0:
-                    ProductsDAO.update_stock(c, oi["product_id"], -reverse_qty)
+            cur_inv = PurchasesDAO.get_by_id(c, pid)
+            if not cur_inv: c.close(); return 404, {"detail":"غير موجود"}
+            bad = invoice_lock_reason(c, "purchase", cur_inv, deleting=True)
+            if not bad and c.execute("SELECT 1 FROM product_units WHERE purchase_id=? AND status<>'in_stock' LIMIT 1", (pid,)).fetchone():
+                bad = "لا يمكن حذف الفاتورة: بعض قطعها المسلسلة مباعة أو معيبة"
+            if bad:
+                c.close(); return 400, {"detail": bad}
+            for oi in PurchasesDAO.get_items(c, pid):
+                ProductsDAO.update_stock(c, oi["product_id"], -oi["qty"])   # يُرفض إن بيع من هذه الكمية
             ProductUnitsDAO.delete_by_purchase(c, pid, "in_stock")
             ProductUnitsDAO.unpin_purchase(c, pid)
             PurchasesDAO.delete(c, pid)
@@ -2208,22 +2577,6 @@ def handle_api(method, path, body, req):
             c.close(); return 403, {"detail":"غير مصرح — لا تملك صلاحية الوصول لبيانات المشتريات"}
         if method == "GET" and len(parts) == 2:
             rs = PurchaseReturnsDAO.list(c); c.close(); return 200, rs
-        if method == "POST":
-            items = body.get("items", [])
-            total = sum(i["qty"] * i["price"] for i in items)
-            rid = PurchaseReturnsDAO.create(c, body.get("purchase_id"),
-                  int(body.get("supplier_id")) if body.get("supplier_id") else None,
-                  body.get("date",""), total, body.get("reason",""), body.get("notes",""))
-            for i in items:
-                PurchaseReturnsDAO.create_item(c, rid, i["product_id"], i["qty"], i["price"])
-                ProductsDAO.update_stock(c, i["product_id"], -i["qty"])
-            c.commit()
-            r = BaseDAO.row1(c.execute("SELECT * FROM purchase_returns WHERE id=?", (rid,)))
-            r["items"] = BaseDAO.rows(c.execute(
-                "SELECT pri.*, pr.name as product_name, pr.barcode, pr.unit "
-                "FROM purchase_return_items pri LEFT JOIN products pr ON pr.id=pri.product_id "
-                "WHERE pri.return_id=?", (rid,)))
-            c.close(); return 201, r
 
     # ── تعديل مباشر من التقرير التفصيلي (كمية / سعر شراء / سعر بيع) ──
     if ep == "report_edit" and method == "PUT" and len(parts) == 4:
@@ -2280,7 +2633,7 @@ def handle_api(method, path, body, req):
             new_total = max(0.0, raw - float(sale.get("discount") or 0))
             c.execute("UPDATE sales SET total=? WHERE id=?", (new_total, sid))
             # مزامنة حالة الدفع فقط إن كانت للفاتورة دفعات مسجّلة (المبيعات النقدية بلا دفعات تبقى كما هي)
-            if PaymentsDAO.total_by_ref(c, "sale", sid) > 0:
+            if PaymentsDAO.has_payments(c, "sale", sid):
                 PaymentsDAO.update_invoice_status(c, "sale", sid)
             c.commit()
             res = {"sale": SalesDAO.get_by_id(c, sid), "product_id": it["product_id"],
@@ -2298,7 +2651,7 @@ def handle_api(method, path, body, req):
             except ValueError as e:
                 c.close(); return 400, {"detail": str(e)}
             c.execute("UPDATE service_orders SET service_fee=? WHERE id=?", (fee, rid))
-            if PaymentsDAO.total_by_ref(c, "service", rid) > 0:
+            if PaymentsDAO.has_payments(c, "service", rid):
                 PaymentsDAO.update_invoice_status(c, "service", rid)
             c.commit()
             so = BaseDAO.row1(c.execute("SELECT service_fee, payment_status FROM service_orders WHERE id=?", (rid,)))
@@ -2316,6 +2669,10 @@ def handle_api(method, path, body, req):
             c.close(); return 200,s
         if method=="POST":
             items = body.get("items",[])
+            bad = (items_error(items) or ("أضف صنفًا واحدًا على الأقل" if not items else None)
+                   or ("حالة «مردود» تُنشأ من زر المردود فقط" if body.get("status") == "مردود" else None))
+            if bad:
+                c.close(); return 400, {"detail": bad}
             item_discount_sum = sum(float(i.get("discount",0) or 0) for i in items)
             raw_total = sum(i["qty"]*i["price"] for i in items)
             invoice_discount = max(0.0, float(body.get("discount",0) or 0))
@@ -2344,6 +2701,15 @@ def handle_api(method, path, body, req):
         if method=="PUT" and len(parts)==3:
             sid   = int(parts[2])
             items = body.get("items",[])
+            cur_inv = SalesDAO.get_by_id(c, sid)
+            if not cur_inv: c.close(); return 404, {"detail":"غير موجود"}
+            bad = (invoice_lock_reason(c, "sale", cur_inv, deleting=False) or items_error(items)
+                   or ("أضف صنفًا واحدًا على الأقل" if not items else None)
+                   or ("حالة «مردود» تُنشأ من زر المردود فقط" if body.get("status") == "مردود" else None))
+            if not bad and PaymentsDAO.has_payments(c, "sale", sid) and str(body.get("customer_id")) != str(cur_inv.get("customer_id")):
+                bad = "لا يمكن تغيير الزبون لفاتورة لها دفعات"
+            if bad:
+                c.close(); return 400, {"detail": bad}
             item_discount_sum = sum(float(i.get("discount",0) or 0) for i in items)
             raw_total = sum(i["qty"]*i["price"] for i in items)
             invoice_discount = max(0.0, float(body.get("discount",0) or 0))
@@ -2380,11 +2746,18 @@ def handle_api(method, path, body, req):
                 ProductsDAO.update_stock(c, i["product_id"], -i["qty"])
                 for s2 in serials:
                     ProductUnitsDAO.mark_sold_by_serial(c, s2, i["product_id"], sid)
+            if PaymentsDAO.has_payments(c, "sale", sid):
+                PaymentsDAO.update_invoice_status(c, "sale", sid)
             c.commit()
             s = SalesDAO.get_by_id(c, sid)
             c.close(); return 200,s
         if method=="DELETE" and len(parts)==3:
             sid = int(parts[2])
+            cur_inv = SalesDAO.get_by_id(c, sid)
+            if not cur_inv: c.close(); return 404, {"detail":"غير موجود"}
+            bad = invoice_lock_reason(c, "sale", cur_inv, deleting=True)
+            if bad:
+                c.close(); return 400, {"detail": bad}
             old_items = SalesDAO.get_old_items(c, sid)
             for oi in old_items:
                 ProductsDAO.update_stock(c, oi["product_id"], oi["qty"])
@@ -2457,7 +2830,10 @@ def handle_api(method, path, body, req):
     # ── EMPLOYEES ──
     if ep == "employees":
         if method == "GET" and len(parts) == 2:
-            r = EmployeesDAO.list(c); c.close(); return 200, r
+            r = EmployeesDAO.list(c); c.close()
+            if not user_can_page(u, "expenses"):      # صفحة الخدمات تحتاج الأسماء فقط
+                r = [{"id": e["id"], "name": e["name"], "is_active": e.get("is_active", 1)} for e in r]
+            return 200, r
         if method == "POST":
             if not body.get("name","").strip():
                 c.close(); return 400, {"detail":"اسم الموظف مطلوب"}
@@ -2609,13 +2985,17 @@ def handle_api(method, path, body, req):
                 c.close(); return 400, {"detail":"يجب اختيار الزبون"}
             if not body.get("received_date"):
                 c.close(); return 400, {"detail":"يجب تحديد تاريخ الاستلام"}
-            sid = ServiceOrdersDAO.create(c, body)
             parts_list = body.get("parts", [])
+            if items_error(parts_list):
+                c.close(); return 400, {"detail": items_error(parts_list)}
+            sid = ServiceOrdersDAO.create(c, body)
+            applied = body.get("status") != CANCELLED     # الطلب الملغى لا يخصم قطعًا
+            c.execute("UPDATE service_orders SET stock_applied=? WHERE id=?", (int(applied), sid))
             parts_cost = 0
             for pt in parts_list:
                 qty = int(pt.get("qty",1)); price = float(pt.get("price",0) or 0)
                 ServiceOrdersDAO.add_part(c, sid, pt["product_id"], qty, price)
-                ProductsDAO.update_stock(c, pt["product_id"], -qty)
+                if applied: ProductsDAO.update_stock(c, pt["product_id"], -qty)
                 parts_cost += qty*price
             ServiceOrdersDAO.set_parts_cost(c, sid, parts_cost)
             c.commit()
@@ -2624,32 +3004,47 @@ def handle_api(method, path, body, req):
             sid = int(parts[2])
             old = ServiceOrdersDAO.get_by_id(c, sid)
             if not old: c.close(); return 404, {"detail":"طلب الخدمة غير موجود"}
-            # إن أُرسلت قطع جديدة، نُرجع مخزون القطع القديمة أولاً ثم نطبّق الجديدة
-            if "parts" in body:
+            # المخزون: تُرجَع القطع المخصومة سابقًا ثم تُخصم الحالية ما لم يكن الطلب ملغى
+            if "parts" in body and items_error(body.get("parts", [])):
+                c.close(); return 400, {"detail": items_error(body.get("parts", []))}
+            new_status = body.get("status", old.get("status"))
+            body["status"] = new_status
+            was = bool(old.get("stock_applied", 1))
+            if new_status == CANCELLED:
+                # الطلب الملغى قديمًا (قبل هذا الإصلاح) تُرجَع قطعه عند أول حفظ له
+                applied = False
+            else:
+                applied = True
+            if was:
                 for op in old.get("parts", []):
                     ProductsDAO.update_stock(c, op["product_id"], op["qty"])
-                ServiceOrdersDAO.delete_parts(c, sid)
-                parts_cost = 0
-                for pt in body.get("parts", []):
-                    qty = int(pt.get("qty",1)); price = float(pt.get("price",0) or 0)
-                    ServiceOrdersDAO.add_part(c, sid, pt["product_id"], qty, price)
-                    ProductsDAO.update_stock(c, pt["product_id"], -qty)
-                    parts_cost += qty*price
-                body["parts_cost"] = parts_cost
-            else:
-                body["parts_cost"] = old.get("parts_cost", 0)
+            parts_list = body["parts"] if "parts" in body else old.get("parts", [])
+            ServiceOrdersDAO.delete_parts(c, sid)
+            parts_cost = 0
+            for pt in parts_list:
+                qty = int(pt.get("qty",1)); price = float(pt.get("price",0) or 0)
+                ServiceOrdersDAO.add_part(c, sid, pt["product_id"], qty, price)
+                if applied: ProductsDAO.update_stock(c, pt["product_id"], -qty)
+                parts_cost += qty*price
+            body["parts_cost"] = parts_cost
+            c.execute("UPDATE service_orders SET stock_applied=? WHERE id=?", (int(applied), sid))
             # تعيين تاريخ التسليم تلقائياً عند إتمام الطلب إن لم يُحدَّد
             if body.get("status") == "مكتمل" and not body.get("completed_date"):
                 body["completed_date"] = datetime.now().strftime("%Y-%m-%d")
             ServiceOrdersDAO.update(c, sid, body)
+            if PaymentsDAO.has_payments(c, "service", sid):
+                PaymentsDAO.update_invoice_status(c, "service", sid)
             c.commit()
             r = ServiceOrdersDAO.get_by_id(c, sid); c.close(); return 200, r
         if method == "DELETE" and len(parts) == 3:
             sid = int(parts[2])
             old = ServiceOrdersDAO.get_by_id(c, sid)
             if not old: c.close(); return 404, {"detail":"طلب الخدمة غير موجود"}
-            for op in old.get("parts", []):
-                ProductsDAO.update_stock(c, op["product_id"], op["qty"])
+            if PaymentsDAO.has_payments(c, "service", sid):
+                c.close(); return 400, {"detail": "لا يمكن حذف طلب خدمة له دفعات مسجلة — احذف دفعاته أولًا"}
+            if old.get("stock_applied", 1):
+                for op in old.get("parts", []):
+                    ProductsDAO.update_stock(c, op["product_id"], op["qty"])
             ServiceOrdersDAO.delete(c, sid)
             c.commit(); c.close(); return 200, {"ok": True}
 
@@ -2845,7 +3240,7 @@ def handle_api(method, path, body, req):
             pur = PurchasesDAO.get_by_id(c, ref_id)
             if not pur or str(pur.get("supplier_id")) != str(sup_id) or (pur.get("total") or 0) <= 0 or pur.get("status") == "مردود":
                 c.close(); return 400, {"detail": "فاتورة الشراء غير صالحة لهذا المورد"}
-            remaining = pur["total"] - PaymentsDAO.total_by_ref(c, "purchase", ref_id)
+            remaining = PaymentsDAO.settlement(c, "purchase", pur)[1]
             if pay["amount"] > remaining + 0.005:
                 c.close(); return 400, {"detail": f"مبلغ الشيك أكبر من المتبقي على الفاتورة ({remaining}) — اختر «على حساب المورد»"}
         else:
@@ -2876,7 +3271,9 @@ def handle_api(method, path, body, req):
         if sup_pay:
             PaymentsDAO.delete(c, sup_pay["id"])
             PaymentsDAO.update_invoice_status(c, sup_pay["ref_type"], sup_pay["ref_id"])
-        c.execute("UPDATE payments SET cheque_status='قيد التحصيل', endorsed_to=0 WHERE id=?", (orig_id,))
+        back = "مرتجع" if sup_pay and sup_pay.get("cheque_status") == "مرتجع" else "قيد التحصيل"
+        c.execute("UPDATE payments SET cheque_status=?, endorsed_to=0 WHERE id=?", (back, orig_id))
+        PaymentsDAO.update_invoice_status(c, orig["ref_type"], orig["ref_id"])
         c.commit()
         res = PaymentsDAO.get_by_id(c, orig_id)
         c.close(); return 200, res
@@ -2895,12 +3292,26 @@ def handle_api(method, path, body, req):
             elif ref_type == "account":
                 ps = PaymentsDAO.get_all_by_ref_type(c, "account")
             else:
-                ps = PaymentsDAO.list_recent(c)
+                ps = PaymentsDAO.list_all(c)
+            visible = allowed_party_types(u)
+            ps = [p for p in ps if p["party_type"] in visible]
             c.close(); return 200, ps
         if method == "POST":
             amount = float(body.get("amount", 0))
             if amount <= 0:
                 c.close(); return 400, {"detail": "المبلغ يجب أن يكون أكبر من صفر"}
+            rt = body.get("ref_type","")
+            if rt in ("sale", "purchase", "service"):
+                table = {"sale": "sales", "purchase": "purchases", "service": "service_orders"}[rt]
+                inv = BaseDAO.row1(c.execute(f"SELECT * FROM {table} WHERE id=?", (int(body.get("ref_id",0) or 0),)))
+                if not inv:
+                    c.close(); return 404, {"detail": "الفاتورة غير موجودة"}
+                if rt != "service" and is_return_invoice(inv):
+                    c.close(); return 400, {"detail": "لا تُسجَّل دفعة على فاتورة مردود"}
+                if rt == "service" and inv.get("status") == CANCELLED:
+                    c.close(); return 400, {"detail": "لا تُسجَّل دفعة على طلب خدمة ملغى"}
+                if PaymentsDAO.settlement(c, rt, inv)[2]:
+                    c.close(); return 400, {"detail": "الفاتورة مسدّدة بالكامل (حالتها «مدفوع»). إن كانت آجلة فعلًا فعدّل حالتها إلى «معلق» ثم سجّل الدفعة"}
             pay_id = PaymentsDAO.create(c,
                 body.get("ref_type",""), body.get("ref_id",0), body.get("party_type",""), body.get("party_id",0),
                 amount, body.get("method","نقدي"), body.get("date",""),
@@ -2923,10 +3334,13 @@ def handle_api(method, path, body, req):
                 if pay.get("cheque_status") == "محصّل":
                     c.close(); return 400, {"detail": "لا يمكن حذف دفعة شيك حُصِّل لدى المورد"}
                 if orig:      # حذف دفعة المورد = إلغاء التظهير: يعود الشيك للمحفظة
-                    c.execute("UPDATE payments SET cheque_status='قيد التحصيل', endorsed_to=0 WHERE id=?", (orig["id"],))
+                    back = "مرتجع" if pay.get("cheque_status") == "مرتجع" else "قيد التحصيل"
+                    c.execute("UPDATE payments SET cheque_status=?, endorsed_to=0 WHERE id=?", (back, orig["id"]))
             PaymentsDAO.delete(c, pid)
             c.commit()
             PaymentsDAO.update_invoice_status(c, pay["ref_type"], pay["ref_id"])
+            if pay.get("endorsed_from") and orig:
+                PaymentsDAO.update_invoice_status(c, orig["ref_type"], orig["ref_id"])
             c.commit()
             c.close(); return 200, {"ok": True}
         if method == "PUT" and len(parts)==3:
@@ -2950,6 +3364,9 @@ def handle_api(method, path, body, req):
                 c.close(); return 404, {"detail":"الدفعة غير موجودة"}
             c.commit()
             PaymentsDAO.update_invoice_status(c, old["ref_type"], old["ref_id"])
+            if old.get("endorsed_from"):
+                orig = PaymentsDAO.get_by_id(c, old["endorsed_from"])
+                if orig: PaymentsDAO.update_invoice_status(c, orig["ref_type"], orig["ref_id"])
             c.commit()
             r = PaymentsDAO.get_by_id(c, pid)
             c.close(); return 200, r
@@ -2966,6 +3383,8 @@ def handle_api(method, path, body, req):
         amount = float(body.get("amount",0))
         if amount <= 0:
             c.close(); return 400,{"detail":"المبلغ يجب أن يكون أكبر من صفر"}
+        if body.get("party_type") not in ("customer", "supplier"):
+            c.close(); return 400,{"detail":"نوع الطرف غير صحيح"}
         pay_id = PaymentsDAO.create(c, "account", 0,
             body.get("party_type",""), int(body.get("party_id",0)),
             amount, body.get("method","نقدي"), body.get("date",""),
@@ -2982,6 +3401,26 @@ def handle_api(method, path, body, req):
         items = body.get("items", [])
         notes = body.get("notes", "")
         date  = body.get("date", "")
+
+        orig = PurchasesDAO.get_by_id(c, pid) if pid else None
+        if not orig:
+            c.close(); return 404, {"detail": "الفاتورة الأصلية غير موجودة"}
+        if is_return_invoice(orig):
+            c.close(); return 400, {"detail": "هذه فاتورة مردود ولا يمكن إرجاعها"}
+        if not items or items_error(items):
+            c.close(); return 400, {"detail": items_error(items) or "يجب تحديد صنف واحد على الأقل للإرجاع"}
+        want = {}
+        for i in items:
+            want[i["product_id"]] = want.get(i["product_id"], 0) + i["qty"]
+        for prod_id, q in want.items():
+            bought = c.execute("SELECT COALESCE(SUM(qty),0) FROM purchase_items WHERE purchase_id=? AND product_id=?",
+                               (pid, prod_id)).fetchone()[0]
+            returned = c.execute(
+                "SELECT COALESCE(SUM(ri.qty),0) FROM purchases r JOIN purchase_items ri ON ri.purchase_id=r.id "
+                "WHERE r.status='مردود' AND r.notes LIKE ? AND ri.product_id=?",
+                (f"مردود من فاتورة #{pid} -%", prod_id)).fetchone()[0]
+            if q > bought - returned:
+                c.close(); return 400, {"detail": f"الكمية المُرجَعة أكبر من المتبقي القابل للإرجاع ({max(0, bought - returned)}) للمنتج #{prod_id}"}
 
         # التحقق من السيريالات: يجب أن تكون "متوفرة بالمخزون" (لم تُبَع بعد) لإمكانية إرجاعها للمورد
         for i in items:
@@ -3302,6 +3741,12 @@ tr:hover td{background:#1a1d27}
 <script>
 const API='';
 let TOKEN=localStorage.getItem('token'), USER=null;
+// التاريخ بتوقيت الجهاز بصيغة YYYY-MM-DD
+function localDate(d=new Date()){ return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); }
+// أجرة طلب الخدمة المحتسبة (الملغى لا أجرة له)
+function svcFee(o){ return o && o.status!=='ملغى' ? (o.service_fee||0) : 0; }
+function svcCost(o){ return o && o.status!=='ملغى' ? (o.parts_cost||0) : 0; }
+function canPage(p){ return (USER?.permissions?.pages||[]).includes(p); }
 
 // معالج الأخطاء العام - يمنع توقف الصفحة
 window.onerror = function(msg, src, line, col, err){
@@ -3333,7 +3778,7 @@ async function api(method,path,body){
   if(!r.ok){
     if(r.status===401){TOKEN=null;localStorage.removeItem('token');render();}
     const e=await r.json().catch(()=>({}));
-    throw new Error(e.detail||'خطأ');
+    const er=new Error(e.detail||'خطأ'); er.status=r.status; throw er;
   }
   return r.json();
 }
@@ -3470,7 +3915,7 @@ function customerReceivable(custId){
   const custSales = sales.filter(s=>parseInt(s.customer_id)===parseInt(custId));
   const custServices = serviceOrders.filter(o=>parseInt(o.customer_id)===parseInt(custId));
   const invoicesDue = custSales.reduce((t,s)=>t + Math.max(0,(s.total||0)-(s.paid||0)), 0)
-                    + custServices.reduce((t,o)=>t + Math.max(0,(o.service_fee||0)-(o.paid||0)), 0);
+                    + custServices.reduce((t,o)=>t + (o.remaining||0), 0);
   return Math.max(0, invoicesDue + openingBalance - customerAccountPaid(custId) - customerReturnsCredit(custId));
 }
 
@@ -3511,19 +3956,25 @@ function expiryBadge(p){
   return '';
 }
 
+// يعيد القيمة البديلة عند رفض الصلاحية (403) فقط
+async function getOr(path, fallback){
+  try{ return await api('GET',path); }
+  catch(e){ if(e.status===403) return fallback; throw e; }
+}
+
 async function loadAll(){
   loading=true; render();
   try{
-    const [p,s,cu,pu,sl,st,pays,cfg,expCats,exps,emps,payr,recExp,svcOrd,acctPays,qts] = await Promise.all([
-      api('GET','/api/products'),
-      api('GET','/api/suppliers').catch(()=>[]),   // قد تُرفض (403) إن لم يملك المستخدم صلاحية الموردين
-      api('GET','/api/customers'),
-      api('GET','/api/purchases').catch(()=>[]),   // قد تُرفض (403) إن لم يملك المستخدم صلاحية المشتريات
-      api('GET','/api/sales'), api('GET','/api/dashboard'),
-      api('GET','/api/payments'), api('GET','/api/settings'),
-      api('GET','/api/expense_categories'), api('GET','/api/expenses'),
-      api('GET','/api/employees'), api('GET','/api/payroll'), api('GET','/api/recurring_expenses'),
-      api('GET','/api/service_orders'), api('GET','/api/payments?ref_type=account'), api('GET','/api/quotes')
+    const [p,s,cu,pu,sl,st,cfg,expCats,exps,emps,payr,recExp,svcOrd,acctPays,qts] = await Promise.all([
+      getOr('/api/products',[]),
+      getOr('/api/suppliers',[]),
+      getOr('/api/customers',[]),
+      getOr('/api/purchases',[]),
+      getOr('/api/sales',[]), getOr('/api/dashboard',null),
+      getOr('/api/settings',{}),
+      getOr('/api/expense_categories',[]), getOr('/api/expenses',[]),
+      getOr('/api/employees',[]), getOr('/api/payroll',[]), getOr('/api/recurring_expenses',[]),
+      getOr('/api/service_orders',[]), getOr('/api/payments?ref_type=account',[]), getOr('/api/quotes',[])
     ]);
     products=p; suppliers=s; customers=cu; purchases=pu; sales=sl; stats=st;
     expenseCategories=expCats; expenses=exps; employees=emps; payrollRecords=payr; recurringExpenses=recExp;
@@ -3533,24 +3984,8 @@ async function loadAll(){
     if(USER?.role==='admin'){
       try{ sysUsers = await api('GET','/api/users'); }catch(e){}
     }
-    // إضافة المدفوع والمتبقي لكل فاتورة شراء
-    purchases.forEach(pur=>{
-      const purPays = pays.filter(x=>x.ref_type==='purchase'&&x.ref_id===pur.id);
-      pur.paid      = purPays.reduce((t,x)=>t+x.amount,0);
-      pur.remaining = Math.max(0, (pur.total||0) - pur.paid);
-    });
-    // إضافة المدفوع والمتبقي لكل فاتورة بيع
-    sales.forEach(sale=>{
-      const salePays = pays.filter(x=>x.ref_type==='sale'&&x.ref_id===sale.id);
-      sale.paid      = salePays.reduce((t,x)=>t+x.amount,0);
-      sale.remaining = Math.max(0, (sale.total||0) - sale.paid);
-    });
-    // إضافة المدفوع والمتبقي لكل طلب خدمة
-    serviceOrders.forEach(so=>{
-      const soPays = pays.filter(x=>x.ref_type==='service'&&x.ref_id===so.id);
-      so.paid      = soPays.reduce((t,x)=>t+x.amount,0);
-      so.remaining = Math.max(0, (so.service_fee||0) - so.paid);
-    });
+    // المدفوع والمتبقي لكل فاتورة يحسبهما الخادم. الشيكات المرتجعة لا تُحتسب.
+    accountPayments = accountPayments.filter(p=>!p.bounced);
   }catch(e){console.error(e);}
   loading=false; render();
 }
@@ -3560,6 +3995,7 @@ function render(){
     const el=document.getElementById('app');
     if(!el) return;
     if(!TOKEN){el.innerHTML=loginHTML(); bindLogin(); return;}
+    if(USER?.must_change){el.innerHTML=forcePasswordHTML(); return;}
     el.innerHTML=appHTML(); bindApp();
   }catch(err){
     console.error('Render error:', err);
@@ -3572,6 +4008,28 @@ function render(){
       +'</div>';
   }
 }
+
+function forcePasswordHTML(){
+  const field=(id,label)=>`<div style="margin-bottom:14px;"><label class="lbl">${label}</label><input class="inp" id="${id}" type="password" style="height:44px;"/></div>`;
+  return `<div style="min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0f1117;">
+  <div class="login-card" style="width:380px;padding:40px;background:#161923;border-radius:18px;border:1px solid #1e2537;">
+    <div style="font-size:18px;font-weight:800;color:#f1f5f9;margin-bottom:6px;">🔒 غيّر كلمة المرور</div>
+    <div style="color:#94a3b8;font-size:13px;margin-bottom:18px;">كلمة المرور الحالية هي الافتراضية، ولا يمكن المتابعة قبل تغييرها.</div>
+    <div id="fp-err"></div>
+    ${field('fp-old','كلمة المرور الحالية')}${field('fp-new','كلمة المرور الجديدة')}${field('fp-new2','تأكيد كلمة المرور الجديدة')}
+    <button class="btn p" style="width:100%;justify-content:center;height:46px;" onclick="submitForcedPassword()">حفظ</button>
+  </div></div>`;
+}
+window.submitForcedPassword = async function(){
+  const v=id=>document.getElementById(id).value;
+  const show=m=>{document.getElementById('fp-err').innerHTML='<div class="err">'+m+'</div>';};
+  if(v('fp-new')!==v('fp-new2')) return show('كلمتا المرور غير متطابقتين');
+  try{
+    await api('POST','/api/auth/change-password',{old_password:v('fp-old'), new_password:v('fp-new')});
+    TOKEN=null; USER=null; localStorage.removeItem('token'); render();
+    alert('تم تغيير كلمة المرور. سجّل الدخول بها الآن.');
+  }catch(e){ show(e.message); }
+};
 
 // ── LOGIN ──────────────────────────────────────
 function loginHTML(){
@@ -3610,10 +4068,6 @@ function loginHTML(){
     <button class="btn p" id="lbtn" style="width:100%;justify-content:center;height:46px;font-size:16px;font-weight:800;">
       دخول
     </button>
-    <div style="text-align:center;margin-top:14px;font-size:12px;color:#475569;">
-      افتراضي: <span style="color:#52b788;font-family:monospace;">admin</span> /
-      <span style="color:#52b788;font-family:monospace;">admin123</span>
-    </div>
   </div></div>`;
 }
 
@@ -3637,9 +4091,6 @@ window.togglePwVis = function(){
 function bindLogin(){
   const lu = document.getElementById('lu');
   const lp = document.getElementById('lp');
-  // القيم الافتراضية
-  if(lu) lu.value = 'admin';
-  if(lp) lp.value = 'admin123';
 
   const go = async()=>{
     const u   = lu?.value?.trim()||'';
@@ -3659,7 +4110,7 @@ function bindLogin(){
       TOKEN = data.access_token;
       USER  = data.user;
       localStorage.setItem('token', TOKEN);
-      await loadAll();
+      if(USER.must_change) render(); else await loadAll();
     }catch(e){
       if(err) err.innerHTML = `<div class="err">❌ ${e.message}</div>`;
       btn.disabled    = false;
@@ -3773,7 +4224,7 @@ function dashHTML(){
   if(!stats) return '<div class="spin"></div>';
   return `<div class="ti">لوحة التحكم</div><div class="sub">نظرة عامة على النظام</div>
   <div style="display:grid;grid-template-columns:repeat(6,1fr);gap:14px;margin-bottom:20px;">
-    ${[['المبيعات',stats.total_sales,'#52b788'],['المشتريات',stats.total_purchases,'#60a5fa'],
+    ${[['صافي المبيعات',stats.total_sales,'#52b788'],['تكلفة المباع',(stats.total_cogs||0)+(stats.warranty_loss||0),'#60a5fa'],
        ['المصاريف',stats.total_expenses||0,'#f87171'],['إيراد الخدمات',stats.total_services||0,'#a78bfa'],
        ['الربح الصافي',stats.profit,stats.profit>=0?'#fbbf24':'#f87171'],['مخزون منخفض',stats.low_stock_count,'#f87171']
     ].map(([l,v,c])=>`<div class="stat"><div style="font-size:13px;color:#64748b;">${l}</div>
@@ -3823,7 +4274,7 @@ function dashOverdueCard(){
 }
 
 // الشهر الحالي بصيغة YYYY-MM
-function currentMonth(){ return new Date().toISOString().slice(0,7); }
+function currentMonth(){ return localDate().slice(0,7); }
 
 // الموظفون النشطون اللي لسا ما انسجّل راتبهم لهذا الشهر
 function getEmployeesDuePayroll(){
@@ -3945,7 +4396,7 @@ function warehouseHTML(){
 
 // PURCHASES - مع التاريخ والتفاصيل والفلترة
 function purchasesHTML(){
-  const today=new Date().toISOString().slice(0,10);
+  const today=localDate();
   const first=today.slice(0,7)+'-01';
   return `<div class="ti">المشتريات</div><div class="sub">فواتير الشراء من الموردين</div>
   <div style="display:flex;gap:10px;margin-bottom:14px;flex-wrap:wrap;align-items:center;">
@@ -3994,11 +4445,11 @@ function purRows(list){
     <td>
       <div style="display:flex;gap:4px;flex-wrap:wrap;">
         <button class="btn s" style="padding:3px 8px;font-size:11px;" onclick="togPur(${p.id})">📋 تفاصيل</button>
-        <button class="btn s" style="padding:3px 8px;font-size:11px;" onclick="editPur(${p.id})">✏️ تعديل</button>
+        ${p.status!=='مردود'?`<button class="btn s" style="padding:3px 8px;font-size:11px;" onclick="editPur(${p.id})">✏️ تعديل</button>`:''}
         ${p.status!=='مردود'?`<button class="btn p" style="padding:3px 8px;font-size:11px;background:linear-gradient(135deg,#1e40af,#1e3a8a);" onclick="openPay(${p.id},'purchase')">💳 دفعة</button>`:''}
         ${p.status!=='مردود'?`<button class="btn s" style="padding:3px 8px;font-size:11px;" onclick="viewPayHist(${p.id},'purchase')">📊 الدفعات</button>`:''}
         ${p.status!=='مردود'?`<button class="btn s" style="padding:3px 8px;font-size:11px;color:#fbbf24;border-color:#5c4a23;" onclick="returnPur(${p.id})">↩️ مردود</button>`:''}
-        <button class="btn d" style="padding:3px 8px;font-size:11px;" onclick="deletePur(${p.id})">🗑️</button>
+        ${p.status!=='مردود'?`<button class="btn d" style="padding:3px 8px;font-size:11px;" onclick="deletePur(${p.id})">🗑️</button>`:''}
       </div>
     </td>
   </tr>
@@ -4040,13 +4491,6 @@ window.togPur=function(id){
 // (ملاحظة: تعديل فاتورة الشراء يُفتح عبر window.editPur المعرَّفة لاحقاً بالملف، والتي تُهيّئ السلة بشكل صحيح مع استعادة السيريالات)
 
 // مردود مشتريات
-window.returnPur=function(id){
-  const p=purchases.find(x=>x.id===id);
-  if(!p){alert('الفاتورة غير موجودة');return;}
-  MS={type:'returnpur', data:JSON.parse(JSON.stringify(p))};
-  render();
-};
-
 // POS
 function posHTML(){
   // تجميع الفئات
@@ -4263,7 +4707,7 @@ function renderEntity(type,q=''){
 // ACCOUNTING
 function accSumContentHTML(){
   const tsSales    = sales.reduce((s,x)=>s+x.total, 0);
-  const tsServices = serviceOrders.reduce((s,x)=>s+(x.service_fee||0), 0);
+  const tsServices = serviceOrders.reduce((s,x)=>s+svcFee(x), 0);
   const ts = tsSales + tsServices;
   const tp = purchases.reduce((s,x)=>s+x.total, 0);
   const totalPending = supStats.reduce((s,x)=>s+x.purPending, 0);
@@ -4356,7 +4800,7 @@ function accountingHTML(){
   custStats = customers.map(c=>{
     const saleList = sales.filter(s=> parseInt(s.customer_id)===c.id);
     const svcList  = serviceOrders.filter(o=> parseInt(o.customer_id)===c.id);
-    const total    = saleList.reduce((t,s)=>t+s.total, 0) + svcList.reduce((t,o)=>t+(o.service_fee||0), 0);
+    const total    = saleList.reduce((t,s)=>t+s.total, 0) + svcList.reduce((t,o)=>t+svcFee(o), 0);
     const accPaid  = customerAccountPaid(c.id);
     const paid     = saleList.reduce((t,s)=>t+(s.paid||0), 0) + svcList.reduce((t,o)=>t+(o.paid||0), 0) + accPaid;
     const pending  = customerReceivable(c.id);
@@ -4379,7 +4823,7 @@ function accountingHTML(){
 let _expTab = 'general';
 
 function expensesHTML(){
-  const today = new Date().toISOString().slice(0,7);
+  const today = localDate().slice(0,7);
   const monthExpenses = expenses.filter(e=>(e.date||'').slice(0,7)===today);
   const monthTotal = monthExpenses.reduce((s,e)=>s+(e.amount||0),0);
   const catTotals = {};
@@ -4414,7 +4858,7 @@ window.expTab = function(tab){
 
 // ── تبويب: المصاريف العامة ──
 function expGeneralTabHTML(){
-  const today = new Date().toISOString().slice(0,10);
+  const today = localDate();
   const first = today.slice(0,7)+'-01';
   return `
   <div class="card" style="padding:16px;margin-bottom:14px;">
@@ -4693,8 +5137,8 @@ function getServiceWarrantyStatus(so){
 }
 
 function servicesHTML(){
-  const totalFee = serviceOrders.reduce((s,o)=>s+(o.service_fee||0),0);
-  const totalCost = serviceOrders.reduce((s,o)=>s+(o.parts_cost||0),0);
+  const totalFee = serviceOrders.reduce((s,o)=>s+svcFee(o),0);
+  const totalCost = serviceOrders.reduce((s,o)=>s+svcCost(o),0);
   const pending = serviceOrders.filter(o=>o.status==='قيد الانتظار'||o.status==='قيد التنفيذ').length;
   return `<div class="ti">التركيب والصيانة</div><div class="sub">إدارة طلبات التركيب والصيانة والإصلاح</div>
   <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-bottom:18px;">
@@ -5085,7 +5529,7 @@ window.accTab = async function(tab){
   custStats = customers.map(c=>{
     const saleList = sales.filter(s=>parseInt(s.customer_id)===c.id);
     const svcList  = serviceOrders.filter(o=>parseInt(o.customer_id)===c.id);
-    const total    = saleList.reduce((t,s)=>t+s.total,0) + svcList.reduce((t,o)=>t+(o.service_fee||0),0);
+    const total    = saleList.reduce((t,s)=>t+s.total,0) + svcList.reduce((t,o)=>t+svcFee(o),0);
     const accPaid  = customerAccountPaid(c.id);
     const paid     = saleList.reduce((t,s)=>t+(s.paid||0),0) + svcList.reduce((t,o)=>t+(o.paid||0),0) + accPaid;
     const pending  = customerReceivable(c.id);
@@ -5125,7 +5569,7 @@ window.accTab = async function(tab){
               return '<tr>'
                 + '<td style="font-weight:600;">'+p.date+'</td>'
                 + '<td><div style="font-size:12px;"><span class="badge '+cls+'">'+label+'</span><div style="color:#94a3b8;font-size:11px;margin-top:2px;">'+esc(party)+'</div></div></td>'
-                + '<td style="font-weight:800;color:#52b788;">'+p.amount.toLocaleString()+' '+cur()+'</td>'
+                + '<td style="font-weight:800;color:#52b788;">'+p.amount.toLocaleString()+' '+cur()+(p.bounced?' <span class="badge r">مرتجع</span>':'')+'</td>'
                 + '<td><span class="badge '+(p.method==='نقدي'?'g':p.method==='شيك'?'b':'y')+'">'+p.method+'</span></td>'
                 + '<td style="font-family:monospace;color:#60a5fa;">'+(p.cheque_no||'—')+'</td>'
                 + '<td style="font-size:12px;color:#94a3b8;">'+(p.cheque_bank||'—')+'</td>'
@@ -5135,8 +5579,8 @@ window.accTab = async function(tab){
           + '</tbody></table>';
       }
 
-      const purchaseTotal = purchasePays.reduce((s,p)=>s+p.amount,0);
-      const salesTotal    = salesPays.reduce((s,p)=>s+p.amount,0);
+      const purchaseTotal = purchasePays.reduce((s,p)=>s+(p.bounced?0:p.amount),0);
+      const salesTotal    = salesPays.reduce((s,p)=>s+(p.bounced?0:p.amount),0);
 
       el.innerHTML =
         '<div class="card" style="margin-bottom:16px;overflow:hidden;">'
@@ -5309,7 +5753,7 @@ function paymentsListModal(d){
 }
 
 function allPaymentsHTML(pays, name, party_type, party_id){
-  const total = pays.reduce((s,p)=>s+p.amount,0);
+  const total = pays.reduce((s,p)=>s+(p.bounced?0:p.amount),0);
   const ref_type = party_type==='supplier' ? 'purchase' : 'sale';
   return `<div>
   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
@@ -5330,7 +5774,7 @@ function allPaymentsHTML(pays, name, party_type, party_id){
           : `<span class="badge ${ref_type==='purchase'?'b':'g'}">#${p.ref_id}</span>`}</td>
         <td style="font-weight:600;">${p.date}</td>
         <td><span class="badge ${p.method==='نقدي'?'g':p.method==='شيك'?'b':'y'}">${p.method}</span></td>
-        <td style="font-weight:800;color:#52b788;font-size:14px;">${p.amount.toLocaleString()} ${cur()}</td>
+        <td style="font-weight:800;color:#52b788;font-size:14px;">${p.amount.toLocaleString()} ${cur()}${p.bounced?' <span class="badge r">مرتجع</span>':''}</td>
         <td style="font-size:12px;color:#94a3b8;">${p.cheque_no?'#'+p.cheque_no+' — '+(p.cheque_bank||''):'—'}</td>
         <td style="font-size:12px;color:#64748b;">${p.notes||''}</td>
         <td><div style="display:flex;gap:4px;">
@@ -5366,19 +5810,18 @@ const REPORT_TABS = [
   ['customers','ملخص الزبائن'],['suppliers-summary','ملخص الموردين'],['inventory','المخزون']
 ];
 function reportsHTML(){
-  const ts=sales.reduce((s,x)=>s+x.total,0), tp=purchases.reduce((s,x)=>s+x.total,0);
-  const te=expenses.reduce((s,x)=>s+(x.amount||0),0);
+  const st=stats||{};
   // التبويبات المسموح بها لهذا المستخدم (مخصصة إن وُجدت، وإلا كل التبويبات)
   const allowedReports = USER?.permissions?.reports || REPORT_TABS.map(([id])=>id);
   const visibleTabs = REPORT_TABS.filter(([id])=>allowedReports.includes(id));
   const firstTab = visibleTabs[0]?.[0] || 'sales';
   return `<div class="ti">التقارير</div><div class="sub">تقارير شاملة لجميع العمليات</div>
-  <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-bottom:18px;">
-    <div class="stat"><div style="font-size:13px;color:#64748b;">المبيعات</div><div style="font-size:19px;font-weight:800;color:#52b788;margin-top:7px;">${ts.toLocaleString()} ${cur()}</div></div>
-    <div class="stat"><div style="font-size:13px;color:#64748b;">المشتريات</div><div style="font-size:19px;font-weight:800;color:#60a5fa;margin-top:7px;">${tp.toLocaleString()} ${cur()}</div></div>
-    <div class="stat"><div style="font-size:13px;color:#64748b;">المصاريف</div><div style="font-size:19px;font-weight:800;color:#f87171;margin-top:7px;">${te.toLocaleString()} ${cur()}</div></div>
-    <div class="stat"><div style="font-size:13px;color:#64748b;">الربح الصافي</div><div style="font-size:19px;font-weight:800;color:#fbbf24;margin-top:7px;">${(ts-tp-te).toLocaleString()} ${cur()}</div></div>
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:14px;margin-bottom:8px;">
+    ${[['صافي المبيعات',st.total_sales,'#52b788'],['تكلفة المباع',st.total_cogs,'#60a5fa'],['خسائر الكفالة',st.warranty_loss,'#f87171'],
+       ['صافي الخدمات',(st.total_services||0)-(st.total_services_cost||0),'#a78bfa'],['المصاريف والسلف',st.total_expenses,'#f87171'],
+       ['الربح الصافي',st.profit,'#fbbf24']].map(([l,v,color])=>`<div class="stat"><div style="font-size:13px;color:#64748b;">${l}</div><div style="font-size:19px;font-weight:800;color:${color};margin-top:7px;">${(v||0).toLocaleString()} ${cur()}</div></div>`).join('')}
   </div>
+  <div style="font-size:12px;color:#64748b;margin-bottom:18px;">الربح = صافي المبيعات − تكلفة المباع − خسائر الكفالة + صافي الخدمات − المصاريف والسلف (لكل الفترات)</div>
   <div style="display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap;" id="rep-tabs">
     ${visibleTabs.length ? visibleTabs.map(([id,label],i)=>`<button class="btn ${i===0?'p':'s'}" data-rep="${id}">${label}</button>`).join('')
       : '<div style="color:#64748b;font-size:13px;padding:10px;">لا تملك صلاحية الوصول لأي تقرير — راجع المدير</div>'}
@@ -5388,7 +5831,7 @@ function reportsHTML(){
 
 function repContent(type){
   if(type==='sales'){
-    const today=new Date().toISOString().slice(0,10);
+    const today=localDate();
     const first=today.slice(0,7)+'-01';
     return `
     <div class="card" style="padding:16px;margin-bottom:14px;">
@@ -5408,7 +5851,7 @@ function repContent(type){
   }
 
   if(type==='detailed'){
-    const today=new Date().toISOString().slice(0,10);
+    const today=localDate();
     const first=today.slice(0,7)+'-01';
     return `
     <div class="card" style="padding:16px;margin-bottom:14px;">
@@ -5438,7 +5881,7 @@ function repContent(type){
   }
 
   if(type==='top-products'){
-    const today=new Date().toISOString().slice(0,10);
+    const today=localDate();
     const first=today.slice(0,7)+'-01';
     return `
     <div class="card" style="padding:16px;margin-bottom:14px;">
@@ -5496,7 +5939,7 @@ function repContent(type){
     </div></div>`;
 
   if(type==='sup-detail'){
-    const today=new Date().toISOString().slice(0,10);
+    const today=localDate();
     const first=today.slice(0,7)+'-01';
     const supOpts = suppliers.map(s=>'<option value="'+s.id+'">'+s.name+'</option>').join('');
     // نُرجع HTML مع استدعاء مباشر للدالة - بدون id binding
@@ -5520,7 +5963,7 @@ function repContent(type){
   }
 
   if(type==='cust-detail'){
-    const today=new Date().toISOString().slice(0,10);
+    const today=localDate();
     const first=today.slice(0,7)+'-01';
     const custOpts = customers.map(c=>'<option value="'+c.id+'">'+c.name+'</option>').join('');
     return '<div class="card" style="padding:20px;margin-bottom:14px;">'
@@ -5548,7 +5991,7 @@ function repContent(type){
       const o=sales.filter(s=>parseInt(s.customer_id)===c.id);
       const svcs=serviceOrders.filter(so=>parseInt(so.customer_id)===c.id);
       const accPaid = customerAccountPaid(c.id);
-      const totalSales = o.reduce((t,s)=>t+(s.total||0),0) + svcs.reduce((t,so)=>t+(so.service_fee||0),0);
+      const totalSales = o.reduce((t,s)=>t+(s.total||0),0) + svcs.reduce((t,so)=>t+svcFee(so),0);
       const totalPaid  = o.reduce((t,s)=>t+(s.paid||0),0) + svcs.reduce((t,so)=>t+(so.paid||0),0) + accPaid;
       const totalRem   = customerReceivable(c.id);
       return `<tr>
@@ -5565,7 +6008,7 @@ function repContent(type){
       </tr>`;}).join('')||'<tr><td colspan="8" style="text-align:center;color:#475569;padding:20px;">لا يوجد زبائن</td></tr>'}
     </tbody></table>
     <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:12px;padding:14px;border-top:1px solid #1e2537;">
-      <div class="stat" style="text-align:center;"><div style="font-size:11px;color:#64748b;">إجمالي المبيعات والخدمات</div><div style="font-size:16px;font-weight:800;color:#52b788;margin-top:5px;">${(sales.reduce((s,x)=>s+(x.total||0),0)+serviceOrders.reduce((s,x)=>s+(x.service_fee||0),0)).toLocaleString()} ${cur()}</div></div>
+      <div class="stat" style="text-align:center;"><div style="font-size:11px;color:#64748b;">إجمالي المبيعات والخدمات</div><div style="font-size:16px;font-weight:800;color:#52b788;margin-top:5px;">${(sales.reduce((s,x)=>s+(x.total||0),0)+serviceOrders.reduce((s,x)=>s+svcFee(x),0)).toLocaleString()} ${cur()}</div></div>
       <div style="text-align:center;" class="stat"><div style="font-size:11px;color:#64748b;">إجمالي المدفوع</div><div style="font-size:16px;font-weight:800;color:#60a5fa;margin-top:5px;">${(sales.reduce((s,x)=>s+(x.paid||0),0)+serviceOrders.reduce((s,x)=>s+(x.paid||0),0)+accountPayments.filter(p=>p.party_type==='customer').reduce((s,x)=>s+(x.amount||0),0)).toLocaleString()} ${cur()}</div></div>
       <div class="stat" style="text-align:center;"><div style="font-size:11px;color:#64748b;">إجمالي المتبقي</div><div style="font-size:16px;font-weight:800;color:#fbbf24;margin-top:5px;">${customers.reduce((s,c)=>s+customerReceivable(c.id),0).toLocaleString()} ${cur()}</div></div>
     </div>
@@ -5610,7 +6053,7 @@ function repContent(type){
     </tbody></table></div></div>`;
 
   if(type==='expenses-report'){
-    const today = new Date().toISOString().slice(0,10);
+    const today = localDate();
     const first = today.slice(0,7)+'-01';
     return `
     <div class="card" style="padding:16px;margin-bottom:14px;">
@@ -5628,7 +6071,7 @@ function repContent(type){
   }
 
   if(type==='cheques'){
-    const today = new Date().toISOString().slice(0,10);
+    const today = localDate();
     const first = today.slice(0,7)+'-01';
     return `
     <div class="card" style="padding:18px;margin-bottom:14px;">
@@ -5763,7 +6206,7 @@ function salesChartHTML(list){
       const d = new Date(s.date);
       const day = d.getDay();
       d.setDate(d.getDate()-day);
-      key = d.toISOString().slice(0,10);
+      key = localDate(d);
     }
     buckets[key] = (buckets[key]||0) + (s.total||0);
   });
@@ -5881,7 +6324,7 @@ window.renderDetailedReport = function(){
   }
 
   if(kind !== 'sale'){
-    serviceOrders.filter(o=>(o.received_date||'')>=from && (o.received_date||'')<=to && (!custId || parseInt(o.customer_id)===custId)).forEach(o=>{
+    serviceOrders.filter(o=>o.status!=='ملغى' && (o.received_date||'')>=from && (o.received_date||'')<=to && (!custId || parseInt(o.customer_id)===custId)).forEach(o=>{
       const buyPrice = o.parts_cost||0;
       const sellPrice = o.service_fee||0;
       rows.push({
@@ -6012,10 +6455,11 @@ window.renderTopProducts = function(){
   const list = sales.filter(s => s.date >= from && s.date <= to);
   const agg = {}; // product_id -> {qty, revenue}
   list.forEach(s=>{
+    const sign = salesIsReturn(s) ? -1 : 1;
     (s.items||[]).forEach(it=>{
       if(!agg[it.product_id]) agg[it.product_id] = {qty:0, revenue:0};
-      agg[it.product_id].qty     += (it.qty||0);
-      agg[it.product_id].revenue += (it.qty||0)*(it.price||0);
+      agg[it.product_id].qty     += sign*(it.qty||0);
+      agg[it.product_id].revenue += sign*((it.qty||0)*(it.price||0) - (it.discount||0));
     });
   });
   const rowsArr = products.map(p=>({
@@ -6025,7 +6469,7 @@ window.renderTopProducts = function(){
   }));
   const sold   = rowsArr.filter(r=>r.qty>0).sort((a,b)=>b.qty-a.qty);
   const top10  = sold.slice(0,10);
-  const slow   = rowsArr.filter(r=>r.qty===0);
+  const slow   = rowsArr.filter(r=>r.qty<=0);
   const least10= sold.slice(-10).reverse();
 
   el.innerHTML = printPdfToolbar('top-products-print','تقرير الأكثر/الأقل مبيعاً') + `<div id="top-products-print">
@@ -6077,14 +6521,14 @@ window.copyCustomerStatement = async function(custId){
   const custSales = sales.filter(s=>parseInt(s.customer_id)===custId)
     .map(s=>({id:s.id, date:s.date, total:s.total, paid:s.paid, remaining:s.remaining, label:'فاتورة'}));
   const custServices = serviceOrders.filter(o=>parseInt(o.customer_id)===custId)
-    .map(o=>({id:o.id, date:o.received_date, total:o.service_fee, paid:o.paid, remaining:o.remaining, label:'خدمة ('+o.service_type+')'}));
+    .map(o=>({id:o.id, date:o.received_date, total:svcFee(o), paid:o.paid, remaining:o.remaining, label:'خدمة ('+o.service_type+')'}));
   const allOps    = [...custSales, ...custServices].sort((a,b)=>(a.date||'').localeCompare(b.date||''));
   const total     = allOps.reduce((t,s)=>t+(s.total||0),0);
   const paid      = allOps.reduce((t,s)=>t+(s.paid||0),0);
   const remaining = Math.max(0, total-paid);
   const unpaid    = allOps.filter(s=>(s.remaining||0)>0);
   const overdue   = customerOverdueInfo(custId);
-  const today     = new Date().toISOString().slice(0,10);
+  const today     = localDate();
 
   let txt = `📋 كشف حساب — ${c.name}\n`;
   txt += `📅 تاريخ الكشف: ${today}\n`;
@@ -6323,7 +6767,7 @@ function custPaymentsTableHTML(payments){
       ${payments.map(pay=>`<tr>
         <td style="font-size:12px;padding:5px 8px;color:#94a3b8;">${pay.date}</td>
         <td style="font-size:12px;padding:5px 8px;"><span class="badge ${pay.method==='نقدي'?'g':pay.method==='شيك'?'b':'y'}">${pay.method}</span></td>
-        <td style="font-size:13px;padding:5px 8px;font-weight:800;color:#52b788;">${(pay.amount||0).toLocaleString()} ${cur()}</td>
+        <td style="font-size:13px;padding:5px 8px;font-weight:800;color:#52b788;">${(pay.amount||0).toLocaleString()} ${cur()}${pay.bounced?' <span class="badge r">مرتجع</span>':''}</td>
         <td style="font-size:12px;padding:5px 8px;font-family:monospace;color:#60a5fa;">${pay.cheque_no||'—'}</td>
         <td style="font-size:12px;padding:5px 8px;color:#94a3b8;">${pay.cheque_bank||'—'}</td>
         <td style="font-size:12px;padding:5px 8px;color:#64748b;">${esc(pay.notes)||''}</td>
@@ -6502,14 +6946,14 @@ function custRepHTML(d){
       <td style="color:#94a3b8;">${pay.date}</td>
       <td style="color:#64748b;">#${pay.ref_id}</td>
       <td><span class="badge ${pay.method==='نقدي'?'g':pay.method==='شيك'?'b':'y'}">${pay.method}</span></td>
-      <td style="font-weight:800;color:#52b788;font-size:14px;">${(pay.amount||0).toLocaleString()} ${cur()}</td>
+      <td style="font-weight:800;color:#52b788;font-size:14px;">${(pay.amount||0).toLocaleString()} ${cur()}${pay.bounced?' <span class="badge r">مرتجع</span>':''}</td>
       <td style="font-family:monospace;font-size:12px;color:#60a5fa;">${pay.cheque_no||'—'}</td>
       <td style="font-size:12px;color:#94a3b8;">${pay.cheque_bank||'—'}</td>
       <td style="font-size:12px;color:#64748b;">${pay.notes||''}</td>
     </tr>`).join('')}
     </tbody></table>
     <div style="text-align:left;padding:10px 16px;border-top:1px solid #1e2537;font-size:15px;font-weight:800;color:#52b788;">
-      إجمالي الدفعات: ${all_payments.reduce((s,p)=>s+(p.amount||0),0).toLocaleString()} ${cur()}
+      إجمالي الدفعات: ${all_payments.reduce((s,p)=>s+(p.bounced?0:(p.amount||0)),0).toLocaleString()} ${cur()}
     </div>
   </div>`:''}
 
@@ -6591,7 +7035,7 @@ function supPurchaseCardHTML(p){
       ${p.payments.map(pay=>`<tr>
         <td style="font-size:12px;padding:5px 8px;color:#94a3b8;">${pay.date}</td>
         <td style="font-size:12px;padding:5px 8px;"><span class="badge ${pay.method==='نقدي'?'g':pay.method==='شيك'?'b':'y'}">${pay.method}</span></td>
-        <td style="font-size:13px;padding:5px 8px;font-weight:800;color:#52b788;">${(pay.amount||0).toLocaleString()} ${cur()}</td>
+        <td style="font-size:13px;padding:5px 8px;font-weight:800;color:#52b788;">${(pay.amount||0).toLocaleString()} ${cur()}${pay.bounced?' <span class="badge r">مرتجع</span>':''}</td>
         <td style="font-size:12px;padding:5px 8px;font-family:monospace;color:#60a5fa;">${pay.cheque_no||'—'}</td>
         <td style="font-size:12px;padding:5px 8px;color:#94a3b8;">${pay.cheque_bank||'—'}</td>
         <td style="font-size:12px;padding:5px 8px;color:#64748b;">${pay.notes||''}</td>
@@ -6641,14 +7085,14 @@ function supRepHTML(d){
       <td style="color:#94a3b8;">${pay.date}</td>
       <td style="color:#64748b;">#${pay.ref_id}</td>
       <td><span class="badge ${pay.method==='نقدي'?'g':pay.method==='شيك'?'b':'y'}">${pay.method}</span></td>
-      <td style="font-weight:800;color:#52b788;font-size:14px;">${(pay.amount||0).toLocaleString()} ${cur()}</td>
+      <td style="font-weight:800;color:#52b788;font-size:14px;">${(pay.amount||0).toLocaleString()} ${cur()}${pay.bounced?' <span class="badge r">مرتجع</span>':''}</td>
       <td style="font-family:monospace;font-size:12px;color:#60a5fa;">${pay.cheque_no||'—'}</td>
       <td style="font-size:12px;color:#94a3b8;">${pay.cheque_bank||'—'}</td>
       <td style="font-size:12px;color:#64748b;">${pay.notes||''}</td>
     </tr>`).join('')}
     </tbody></table>
     <div style="text-align:left;padding:10px 16px;border-top:1px solid #1e2537;font-size:15px;font-weight:800;color:#52b788;">
-      إجمالي الدفعات: ${all_payments.reduce((s,p)=>s+(p.amount||0),0).toLocaleString()} ${cur()}
+      إجمالي الدفعات: ${all_payments.reduce((s,p)=>s+(p.bounced?0:(p.amount||0)),0).toLocaleString()} ${cur()}
     </div>
   </div>`:''}
 
@@ -6833,7 +7277,7 @@ window.exportExcelSection = function(elId, title){
     XLSX.utils.book_append_sheet(wb, ws, sheetName);
   });
   const safeName = (title||'تقرير').replace(/[\\/:*?"<>|]/g,'_');
-  const today = new Date().toISOString().slice(0,10);
+  const today = localDate();
   XLSX.writeFile(wb, `${safeName}_${today}.xlsx`);
 };
 
@@ -6933,6 +7377,8 @@ function modalHTML(){
   if(MS.type==='chequeEndorse') return chequeEndorseModal(MS.data||{});
   if(MS.type==='saleslist')  return salesListModal();
   if(MS.type==='editsale')   return editSaleModal(MS.data||{});
+  if(MS.type==='esSerials')  return esSerialsModal(MS.data||{});
+  if(MS.type==='purSerials') return purSerialsModal(MS.data||{});
   if(MS.type==='accountpay') return accountPayModal(MS.data||{});
   if(MS.type==='editpayment') return editPaymentModal(MS.data||{});
   if(MS.type==='done')     return doneModal(MS.data);
@@ -7320,7 +7766,7 @@ window.openEditPayment = function(payment){
   render();
 };
 function payModal(d){
-  const today = new Date().toISOString().slice(0,10);
+  const today = localDate();
   const paidSoFar = d.paid || 0;
   const remaining = Math.max(0, Math.abs(d.total||0) - paidSoFar);
   return '<div class="overlay" id="mover"><div class="modal" style="max-width:520px;">'
@@ -7330,9 +7776,9 @@ function payModal(d){
     + '<button class="btn s" style="padding:4px 9px;" id="mc">✕</button>'
   + '</div>'
   + '<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:16px;">'
-    + '<div class="stat" style="text-align:center;"><div style="font-size:11px;color:#64748b;">إجمالي الفاتورة</div><div style="font-size:15px;font-weight:800;color:#f1f5f9;margin-top:4px;">'+Math.abs(d.total||0).toLocaleString()+' ر.س</div></div>'
-    + '<div class="stat" style="text-align:center;"><div style="font-size:11px;color:#64748b;">المدفوع</div><div style="font-size:15px;font-weight:800;color:#52b788;margin-top:4px;">'+paidSoFar.toLocaleString()+' ر.س</div></div>'
-    + '<div class="stat" style="text-align:center;"><div style="font-size:11px;color:#64748b;">المتبقي</div><div style="font-size:15px;font-weight:800;color:'+(remaining>0?'#f87171':'#52b788')+';margin-top:4px;">'+remaining.toLocaleString()+' ر.س</div></div>'
+    + '<div class="stat" style="text-align:center;"><div style="font-size:11px;color:#64748b;">إجمالي الفاتورة</div><div style="font-size:15px;font-weight:800;color:#f1f5f9;margin-top:4px;">'+Math.abs(d.total||0).toLocaleString()+' '+cur()+'</div></div>'
+    + '<div class="stat" style="text-align:center;"><div style="font-size:11px;color:#64748b;">المدفوع</div><div style="font-size:15px;font-weight:800;color:#52b788;margin-top:4px;">'+paidSoFar.toLocaleString()+' '+cur()+'</div></div>'
+    + '<div class="stat" style="text-align:center;"><div style="font-size:11px;color:#64748b;">المتبقي</div><div style="font-size:15px;font-weight:800;color:'+(remaining>0?'#f87171':'#52b788')+';margin-top:4px;">'+remaining.toLocaleString()+' '+cur()+'</div></div>'
   + '</div>'
   + '<div id="merr"></div>'
   + '<div class="g2" style="margin-bottom:12px;">'
@@ -7382,12 +7828,12 @@ function payModal(d){
 // ── مودال سجل الدفعات ──
 function payHistModal(d){
   const payments = d.payments || [];
-  const paidTotal = payments.reduce((s,p)=>s+p.amount,0);
-  const remaining = Math.max(0, Math.abs(d.total||0) - paidTotal);
+  const paidTotal = d.paid || 0;
+  const remaining = d.remaining || 0;
   const rows = payments.map(p=>'<tr>'
     + '<td style="font-weight:600;">'+p.date+'</td>'
     + '<td><span class="badge '+(p.method==='نقدي'?'g':p.method==='شيك'?'b':'y')+'">'+p.method+'</span></td>'
-    + '<td style="font-weight:800;color:#52b788;">'+p.amount.toLocaleString()+' '+cur()+'</td>'
+    + '<td style="font-weight:800;color:#52b788;">'+p.amount.toLocaleString()+' '+cur()+(p.bounced?' <span class="badge r">مرتجع</span>':'')+'</td>'
     + '<td style="font-size:12px;color:#64748b;">'+(p.cheque_no?'#'+p.cheque_no+' '+p.cheque_bank:'')+'</td>'
     + '<td style="font-size:12px;color:#94a3b8;">'+(p.notes||'')+'</td>'
     + '<td><div style="display:flex;gap:4px;">'
@@ -7402,9 +7848,9 @@ function payHistModal(d){
     + '<button class="btn s" style="padding:4px 9px;" id="mc">✕</button>'
   + '</div>'
   + '<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:16px;">'
-    + '<div class="stat" style="text-align:center;"><div style="font-size:11px;color:#64748b;">إجمالي الفاتورة</div><div style="font-size:15px;font-weight:800;color:#f1f5f9;margin-top:4px;">'+Math.abs(d.total||0).toLocaleString()+' ر.س</div></div>'
-    + '<div class="stat" style="text-align:center;"><div style="font-size:11px;color:#64748b;">إجمالي المدفوع</div><div style="font-size:15px;font-weight:800;color:#52b788;margin-top:4px;">'+paidTotal.toLocaleString()+' ر.س</div></div>'
-    + '<div class="stat" style="text-align:center;"><div style="font-size:11px;color:#64748b;">المتبقي</div><div style="font-size:15px;font-weight:800;color:'+(remaining>0?'#f87171':'#52b788')+';margin-top:4px;">'+remaining.toLocaleString()+' ر.س</div></div>'
+    + '<div class="stat" style="text-align:center;"><div style="font-size:11px;color:#64748b;">إجمالي الفاتورة</div><div style="font-size:15px;font-weight:800;color:#f1f5f9;margin-top:4px;">'+Math.abs(d.total||0).toLocaleString()+' '+cur()+'</div></div>'
+    + '<div class="stat" style="text-align:center;"><div style="font-size:11px;color:#64748b;">إجمالي المدفوع</div><div style="font-size:15px;font-weight:800;color:#52b788;margin-top:4px;">'+paidTotal.toLocaleString()+' '+cur()+'</div></div>'
+    + '<div class="stat" style="text-align:center;"><div style="font-size:11px;color:#64748b;">المتبقي</div><div style="font-size:15px;font-weight:800;color:'+(remaining>0?'#f87171':'#52b788')+';margin-top:4px;">'+remaining.toLocaleString()+' '+cur()+'</div></div>'
   + '</div>'
   + (payments.length
     ? '<div class="card" style="margin-bottom:14px;"><table><thead><tr><th>التاريخ</th><th>الطريقة</th><th>المبلغ</th><th>الشيك</th><th>ملاحظات</th><th></th></tr></thead><tbody>'+rows+'</tbody></table></div>'
@@ -7553,7 +7999,7 @@ function purModal(){
       </select>
     </div>
     <div><label class="lbl">التاريخ</label>
-      <input class="inp" type="date" id="pud" value="${new Date().toISOString().slice(0,10)}"/>
+      <input class="inp" type="date" id="pud" value="${localDate()}"/>
     </div>
     <div><label class="lbl">الحالة</label>
       <select class="inp" id="pust">${['معلق','مدفوع','مدفوع جزئياً'].map(s=>`<option>${s}</option>`).join('')}</select>
@@ -7610,7 +8056,7 @@ function purModal(){
   <table><thead><tr><th>المنتج</th><th>الكمية</th><th>سعر الشراء</th><th>الاجمالي</th><th></th></tr></thead><tbody>
   ${cart.map((i,idx)=>`<tr>
     <td style="font-weight:600;color:#f1f5f9;">${i.name}${(i.serials&&i.serials.length)?`<div style="font-size:10px;color:#52b788;font-family:monospace;margin-top:2px;">📟 ${i.serials.join(', ')}</div>`:''}</td>
-    <td><input class="inp" type="number" style="width:70px;padding:4px 7px;" value="${i.qty}" min="1" ${(i.serials&&i.serials.length)?'disabled':''} onchange="updCart(${idx},'qty',this.value)"/></td>
+    <td><input class="inp" type="number" style="width:70px;padding:4px 7px;" value="${i.qty}" min="1" ${(i.serials&&i.serials.length)?'readonly title="الكمية تتبع عدد السيريالات"':''} onchange="updCart(${idx},'qty',this.value)"/>${(i.serials&&i.serials.length)?`<button class="btn s" style="padding:2px 7px;font-size:11px;margin-top:4px;display:block;" onclick="purEditSerials(${idx})">📟 السيريالات</button>`:''}</td>
     <td><input class="inp" type="number" style="width:90px;padding:4px 7px;" value="${i.price}" onchange="updCart(${idx},'price',this.value)"/></td>
     <td style="color:#52b788;font-weight:700;">${(i.qty*i.price).toLocaleString()} ${cur()}</td>
     <td><button class="btn d" style="padding:3px 7px;" onclick="remCart(${idx})">🗑️</button></td>
@@ -7629,7 +8075,7 @@ function showPurSelected(p) {
   const box = document.getElementById('pur-selected');
   if(!box) return;
   document.getElementById('pur-sel-name').textContent = p.name;
-  document.getElementById('pur-sel-info').textContent = 'باركود: '+p.barcode+' | '+(p.category||'')+' | سعر الشراء: '+p.buy_price+' ر.س';
+  document.getElementById('pur-sel-info').textContent = 'باركود: '+p.barcode+' | '+(p.category||'')+' | سعر الشراء: '+p.buy_price+' '+cur();
   document.getElementById('pur-sel-stock').textContent = 'مخزون: '+p.stock+' '+p.unit;
   box.style.display='block';
 }
@@ -7812,7 +8258,7 @@ window.returnUnitToSupplier = async function(unitId){
   try{
     await api('POST','/api/purchase_return', {
       purchase_id: r.purchase_info.purchase_id,
-      date: new Date().toISOString().slice(0,10),
+      date: localDate(),
       notes: 'إرجاع من نافذة بحث السيريال',
       items: [{product_id: r.product_id, qty:1, price: r.purchase_info.price, serials:[r.serial]}]
     });
@@ -7831,7 +8277,7 @@ window.returnUnitFromCustomer = async function(unitId){
   try{
     await api('POST','/api/sale_return', {
       sale_id: r.sale_info.sale_id,
-      date: new Date().toISOString().slice(0,10),
+      date: localDate(),
       notes: 'إرجاع من نافذة بحث السيريال',
       items: [{product_id: r.product_id, qty:1, price: r.sale_info.price, serials:[r.serial]}]
     });
@@ -8070,7 +8516,7 @@ function editPurModal(p){
   const cartRows = cart.map((item,idx)=>`
     <tr>
       <td style="font-weight:600;color:#f1f5f9;">${item.name}${(item.serials&&item.serials.length)?`<div style="font-size:10px;color:#52b788;font-family:monospace;margin-top:2px;">📟 ${item.serials.join(', ')}</div>`:''}</td>
-      <td><input class="inp" type="number" style="width:70px;padding:4px 7px;" value="${item.qty}" min="1" ${(item.serials&&item.serials.length)?'disabled':''} onchange="updCart(${idx},'qty',this.value)"/></td>
+      <td><input class="inp" type="number" style="width:70px;padding:4px 7px;" value="${item.qty}" min="1" ${(item.serials&&item.serials.length)?'readonly title="الكمية تتبع عدد السيريالات"':''} onchange="updCart(${idx},'qty',this.value)"/>${(item.serials&&item.serials.length)?`<button class="btn s" style="padding:2px 7px;font-size:11px;margin-top:4px;display:block;" onclick="purEditSerials(${idx})">📟 السيريالات</button>`:''}</td>
       <td><input class="inp" type="number" style="width:85px;padding:4px 7px;" value="${item.price}" onchange="updCart(${idx},'price',this.value)"/></td>
       <td style="color:#52b788;font-weight:700;">${(item.qty*item.price).toLocaleString()} ${cur()}</td>
       <td><button class="btn d" style="padding:3px 7px;" onclick="remCart(${idx})">🗑️</button></td>
@@ -8140,7 +8586,7 @@ function returnPurModal(p){
   </div>
   <div class="g2" style="margin-bottom:14px;">
     <div><label class="lbl">تاريخ المردود</label>
-      <input class="inp" type="date" id="ret-date" value="${new Date().toISOString().slice(0,10)}"/>
+      <input class="inp" type="date" id="ret-date" value="${localDate()}"/>
     </div>
     <div><label class="lbl">ملاحظات</label>
       <input class="inp" id="ret-notes" placeholder="سبب المردود..."/>
@@ -8230,7 +8676,7 @@ function returnItemsModal(d){
         <option value="" ${!cust?'selected':''}>زبون عام</option>
         ${customers.map(c=>`<option value="${c.id}" ${String(c.id)===String(cust)?'selected':''}>${esc(c.name)}</option>`).join('')}
       </select></div>
-    <div><label class="lbl">تاريخ المردود</label><input class="inp" type="date" id="ri-date" value="${new Date().toISOString().slice(0,10)}"/></div>
+    <div><label class="lbl">تاريخ المردود</label><input class="inp" type="date" id="ri-date" value="${localDate()}"/></div>
   </div>
   <div style="margin-bottom:12px;"><label class="lbl">السبب / ملاحظات</label><input class="inp" id="ri-notes" placeholder="مثال: غير مناسب / خطأ في الطلب..."/></div>
   <div style="font-size:13px;font-weight:700;color:#f1f5f9;margin-bottom:8px;">الأصناف المباعة لهذا الزبون (حدد ما سيُرجَع):</div>
@@ -8288,7 +8734,7 @@ function warrantySaleModal(s){
       </select>
     </div>
     <div><label class="lbl">تاريخ المعالجة</label>
-      <input class="inp" type="date" id="war-date" value="${new Date().toISOString().slice(0,10)}"/>
+      <input class="inp" type="date" id="war-date" value="${localDate()}"/>
     </div>
   </div>
   <div style="margin-bottom:14px;"><label class="lbl">وصف العطل / ملاحظات</label>
@@ -8402,7 +8848,7 @@ function returnSaleModal(s){
   </div>
   <div class="g2" style="margin-bottom:14px;">
     <div><label class="lbl">تاريخ المردود</label>
-      <input class="inp" type="date" id="sret-date" value="${new Date().toISOString().slice(0,10)}"/>
+      <input class="inp" type="date" id="sret-date" value="${localDate()}"/>
     </div>
     <div><label class="lbl">ملاحظات</label>
       <input class="inp" id="sret-notes" placeholder="سبب المردود..."/>
@@ -8448,7 +8894,7 @@ function returnSaleModal(s){
 // ── مودال إضافة/تعديل مصروف عام ──
 function expenseFormModal(item){
   const isEdit = !!item.id;
-  const today = new Date().toISOString().slice(0,10);
+  const today = localDate();
   return `<div class="overlay" id="mover"><div class="modal" style="max-width:520px;">
   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:18px;">
     <div style="font-size:16px;font-weight:700;color:#f1f5f9;">${isEdit?'✏️ تعديل مصروف':'➕ إضافة مصروف'}</div>
@@ -8586,7 +9032,7 @@ function recurringFormModal(item){
 
 // ── مودال تسجيل دفعة مصروف متكرر لهذا الشهر ──
 function payRecurringModal(rec){
-  const today = new Date().toISOString().slice(0,10);
+  const today = localDate();
   return `<div class="overlay" id="mover"><div class="modal" style="max-width:480px;">
   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:18px;">
     <div>
@@ -8621,7 +9067,7 @@ function payRecurringModal(rec){
 function payrollFormModal(d){
   const emp = d.employee;
   const advancesTotal = d.advancesTotal || 0;
-  const today = new Date().toISOString().slice(0,10);
+  const today = localDate();
   const month = currentMonth();
   const estimatedNet = Math.max(0, (emp.base_salary||0) - advancesTotal);
   return `<div class="overlay" id="mover"><div class="modal" style="max-width:520px;">
@@ -8677,7 +9123,7 @@ let _svcParts = [];
 
 function serviceFormModal(item){
   const isEdit = !!item.id;
-  const today = new Date().toISOString().slice(0,10);
+  const today = localDate();
   if(!MS._svcPartsInit){
     _svcParts = (item.parts||[]).map(p=>({product_id:p.product_id, name:p.product_name, qty:p.qty, price:p.price}));
     MS._svcPartsInit = true;
@@ -8829,7 +9275,7 @@ window.qtSetProductPrice = function(pid, val){
 
 function quoteFormModal(item){
   const isEdit = !!item.id;
-  const today = new Date().toISOString().slice(0,10);
+  const today = localDate();
   if(!MS._qtItemsInit){
     _qtItems = (item.items||[]).map(i=>({kind:i.kind, product_id:i.product_id, description:i.description,
                                           name:i.kind==='product'?(i.product_name||i.description):i.description,
@@ -9275,7 +9721,7 @@ function bindModal(){
             onmouseout="this.style.background=''">
             <div style="font-weight:700;color:#f1f5f9;font-size:13px;">${p.name}</div>
             <div style="font-size:11px;color:#64748b;margin-top:2px;">
-              ${p.barcode}${p.serial?' | سيريال: '+p.serial:''} | مخزون: ${p.stock} ${p.unit} | سعر الشراء: ${p.buy_price} ر.س
+              ${p.barcode}${p.serial?' | سيريال: '+p.serial:''} | مخزون: ${p.stock} ${p.unit} | سعر الشراء: ${p.buy_price} ${cur()}
             </div>
           </div>`).join('');
         puqBox.style.display = 'block';
@@ -9294,7 +9740,7 @@ function bindModal(){
             const box = document.getElementById('pur-selected');
             if(box){
               document.getElementById('pur-sel-name').textContent = p.name;
-              document.getElementById('pur-sel-info').textContent = 'باركود: '+p.barcode+' | '+p.category+' | سعر الشراء: '+p.buy_price+' ر.س';
+              document.getElementById('pur-sel-info').textContent = 'باركود: '+p.barcode+' | '+p.category+' | سعر الشراء: '+p.buy_price+' '+cur();
               document.getElementById('pur-sel-stock').textContent = 'مخزون: '+p.stock+' '+p.unit;
               box.style.display='block';
             }
@@ -9317,7 +9763,7 @@ function bindModal(){
         const box = document.getElementById('pur-selected');
         if(box){
           document.getElementById('pur-sel-name').textContent = p.name;
-          document.getElementById('pur-sel-info').textContent = 'باركود: '+p.barcode+' | '+p.category+' | سعر الشراء: '+p.buy_price+' ر.س';
+          document.getElementById('pur-sel-info').textContent = 'باركود: '+p.barcode+' | '+p.category+' | سعر الشراء: '+p.buy_price+' '+cur();
           document.getElementById('pur-sel-stock').textContent = 'مخزون: '+p.stock+' '+p.unit;
           box.style.display='block';
         }
@@ -9628,10 +10074,7 @@ function bindModal(){
       if(!pid){ alert('اختر منتجاً'); return; }
       const prod  = products.find(x=>x.id===pid);
       if(!prod) return;
-      if(prod.track_serial){
-        alert('⚠️ هذا المنتج يتطلب اختيار سيريال محدَّد ولا يمكن إضافته من نموذج التعديل المبسَّط.\nيرجى حذف الفاتورة وإعادة إنشائها من نقطة البيع لاختيار السيريال بشكل صحيح.');
-        return;
-      }
+      if(prod.track_serial){ esOpenSerials(pid); return; }
       // إزالة الصنف القديم إن وجد ثم إعادة إضافته
       document.getElementById('esi-row-'+pid)?.remove();
       const tbody = document.getElementById('es-items-body');
@@ -9667,7 +10110,8 @@ function bindModal(){
         if(!pid||!qtyEl||!prEl) return;
         const serialsAttr = row.dataset.serials || '';
         const serials = serialsAttr ? serialsAttr.split(',').filter(Boolean) : [];
-        items.push({ product_id:pid, qty:parseInt(qtyEl.value)||1, price:parseFloat(prEl.value)||0, serials });
+        // نحافظ على خصم البند الأصلي (لا يُصفَّر عند التعديل)
+        items.push({ product_id:pid, qty:parseInt(qtyEl.value)||1, price:parseFloat(prEl.value)||0, serials, discount: parseFloat(row.dataset.discount)||0 });
       });
       if(!items.length){ errEl.innerHTML='<div class="err">أضف صنفاً واحداً على الأقل</div>'; return; }
       try{
@@ -9677,6 +10121,7 @@ function bindModal(){
           pay_method: payEl?.value||'نقدي',
           status:  stEl?.value||'مدفوع',
           notes:   notEl?.value||'',
+          discount: MS.data.discount||0,
           items
         });
         await loadAll();
@@ -9721,6 +10166,39 @@ function bindModal(){
     };
   }
 
+  // ── سيريالات تعديل فاتورة بيع ──
+  if(MS?.type==='esSerials'){
+    const d = MS.data;
+    document.getElementById('es-back').onclick = ()=>{ MS = {type:'editsale', data:d.parent}; render(); };
+    document.getElementById('ms').onclick = ()=>{
+      const sel = [...document.querySelectorAll('.es-ser:checked')].map(cb=>cb.dataset.serial);
+      const par = d.parent, prod = products.find(x=>x.id===d.pid);
+      let it = (par.items||[]).find(x=>x.product_id===d.pid);
+      if(!sel.length){
+        if(!it){ document.getElementById('merr').innerHTML='<div class="err">حدّد سيريالًا واحدًا على الأقل</div>'; return; }
+        if(!confirm('لم تحدّد أي سيريال: سيُحذف هذا الصنف من الفاتورة وتعود قطعه للمخزون. متابعة؟')) return;
+        par.items = par.items.filter(x=>x.product_id!==d.pid);
+      } else if(it){ it.serials_str = sel.join(','); it.qty = sel.length; }
+      else { (par.items = par.items||[]).push({product_id:d.pid, product_name:prod?.name||'', qty:sel.length, price:prod?.sell_price||0, discount:0, serials_str:sel.join(','), track_serial:1}); }
+      MS = {type:'editsale', data:par}; render();
+    };
+  }
+  // ── سيريالات فاتورة شراء ──
+  if(MS?.type==='purSerials'){
+    const d = MS.data;
+    document.getElementById('pser-back').onclick = ()=>{ MS = d.back; render(); };
+    document.getElementById('ms').onclick = ()=>{
+      const list = (document.getElementById('pser-text').value||'').split(/[\n,]+/).map(x=>x.trim()).filter(Boolean);
+      if(!list.length){ document.getElementById('merr').innerHTML='<div class="err">أدخل سيريالًا واحدًا على الأقل</div>'; return; }
+      if(new Set(list).size!==list.length){ document.getElementById('merr').innerHTML='<div class="err">يوجد سيريال مكرر</div>'; return; }
+      const it = cart[d.idx]; if(!it){ MS = d.back; render(); return; }
+      const old = (it.serials||[]).length;
+      it.qty = Math.max(1, (it.qty||0) + (list.length - old));   // الفرق فقط (يحفظ أي فرق قديم بين الكمية والسيريالات)
+      it.serials = list;
+      MS = d.back; render();
+    };
+  }
+
   // ── تظهير شيك ──
   if(MS?.type==='chequeEndorse'){
     document.getElementById('ms').onclick = async()=>{
@@ -9745,7 +10223,7 @@ function bindModal(){
     document.getElementById('ms').onclick=async()=>{
       const errEl = document.getElementById('merr');
       const p     = MS.data||{};
-      const date  = document.getElementById('ret-date')?.value||new Date().toISOString().slice(0,10);
+      const date  = document.getElementById('ret-date')?.value||localDate();
       const notes = document.getElementById('ret-notes')?.value||'';
       const itemsMap = {};
 
@@ -9799,7 +10277,7 @@ function bindModal(){
       try{
         const r = await api('POST','/api/sale_return_items', {
           customer_id: document.getElementById('ri-cust').value || null,
-          date: document.getElementById('ri-date').value || new Date().toISOString().slice(0,10),
+          date: document.getElementById('ri-date').value || localDate(),
           notes: document.getElementById('ri-notes').value || '', items: itemsArr});
         await loadAll(); closeM();
         alert('✅ تم تسجيل المردود ('+r.count+' فاتورة مردود) بقيمة '+(r.total||0).toLocaleString()+' '+cur());
@@ -9813,7 +10291,7 @@ function bindModal(){
       const errEl = document.getElementById('merr');
       const sale  = MS.data||{};
       const resolution = document.getElementById('war-res')?.value||'replace';
-      const date  = document.getElementById('war-date')?.value||new Date().toISOString().slice(0,10);
+      const date  = document.getElementById('war-date')?.value||localDate();
       const notes = document.getElementById('war-notes')?.value||'';
       const map = {};
       document.querySelectorAll('.war-serial-cb:checked').forEach(cb=>{
@@ -9846,7 +10324,7 @@ function bindModal(){
     document.getElementById('ms').onclick=async()=>{
       const errEl = document.getElementById('merr');
       const s     = MS.data||{};
-      const date  = document.getElementById('sret-date')?.value||new Date().toISOString().slice(0,10);
+      const date  = document.getElementById('sret-date')?.value||localDate();
       const notes = document.getElementById('sret-notes')?.value||'';
       const itemsMap = {};
 
@@ -10006,7 +10484,7 @@ function bindModal(){
       if(!amt || amt<=0){ alert('مبلغ غير صالح'); return; }
       try{
         await api('POST','/api/salary_advances', {
-          employee_id: emp.id, amount: amt, date: new Date().toISOString().slice(0,10),
+          employee_id: emp.id, amount: amt, date: localDate(),
           notes: prompt('ملاحظات (اختياري):')||''
         });
         await loadEmployeeAdvances(emp.id);
@@ -10092,13 +10570,9 @@ window.openPay = async function(ref_id, ref_type){
     : ref_type==='service' ? serviceOrders.find(o=>o.id===ref_id)
     : sales.find(s=>s.id===ref_id);
   if(!inv){ alert('الفاتورة غير موجودة'); return; }
-  const invTotal = ref_type==='service' ? inv.service_fee : inv.total;
+  const invTotal = ref_type==='service' ? svcFee(inv) : inv.total;
 
-  let paidSoFar = 0;
-  try{
-    const pays = await api('GET', '/api/payments?ref_type='+ref_type+'&ref_id='+ref_id);
-    paidSoFar = pays.reduce((s,p)=>s+p.amount, 0);
-  }catch(e){}
+  const paidSoFar = inv.paid || 0;
 
   const party_id   = ref_type==='purchase' ? inv.supplier_id : inv.customer_id;
   const party_type = ref_type==='purchase' ? 'supplier' : 'customer';
@@ -10122,7 +10596,7 @@ window.viewPayHist = async function(ref_id, ref_type){
     : ref_type==='service' ? serviceOrders.find(o=>o.id===ref_id)
     : sales.find(s=>s.id===ref_id);
   if(!inv){ alert('الفاتورة غير موجودة'); return; }
-  const invTotal = ref_type==='service' ? inv.service_fee : inv.total;
+  const invTotal = ref_type==='service' ? svcFee(inv) : inv.total;
 
   const party_id   = ref_type==='purchase' ? inv.supplier_id : inv.customer_id;
   const party_name = ref_type==='purchase'
@@ -10138,6 +10612,9 @@ window.viewPayHist = async function(ref_id, ref_type){
     ref_type, ref_id,
     party_name,
     total: invTotal,
+    paid: inv.paid || 0,
+    remaining: inv.remaining || 0,
+    cash_settled: !!inv.cash_settled,
     payments,
     party_type: ref_type==='purchase'?'supplier':'customer',
     party_id
@@ -10600,7 +11077,7 @@ window.holdSale = function(){
   const heldItem = {
     id:         Date.now().toString(36) + Math.random().toString(36).slice(2,6),
     timestamp:  now.getTime(),
-    date:       now.toISOString().slice(0,10),
+    date:       localDate(now),
     time:       now.toTimeString().slice(0,5),
     label:      notes ? notes.slice(0,30) : '',
     custName:   custName === '-- زبون عام --' ? '' : custName,
@@ -10677,7 +11154,7 @@ async function posCheckout(){
     const finalTotal = Math.max(0, rawTotal - itemDiscTotal - invDiscount);
     const res = await api('POST','/api/sales',{
       customer_id: cust ? +cust : null,
-      date: new Date().toISOString().slice(0,10),
+      date: localDate(),
       status: pay==='آجل' ? 'معلق' : 'مدفوع',
       pay_method: pay,
       notes: notes,
@@ -11002,11 +11479,11 @@ function salesBodyHTML(){
           <td style="color:${rem>0?'#f87171':'#52b788'};">${isRet?'—':f(rem)+' '+cur()}</td>
           <td><span class="badge ${isRet?'y':s.status==='مدفوع'?'g':s.status==='مدفوع جزئياً'?'b':'y'}">${s.status}</span>${isRet&&orig?`<div style="font-size:11px;color:#64748b;">من فاتورة #${orig}</div>`:''}</td>
           <td><div style="display:flex;gap:4px;flex-wrap:wrap;">
-            ${!isRet?`<button class="btn s" style="padding:3px 8px;font-size:11px;" onclick="openEditSale(${s.id})">✏️ تعديل</button>`:''}
+            ${!isRet && canPage('sales')?`<button class="btn s" style="padding:3px 8px;font-size:11px;" onclick="openEditSale(${s.id})">✏️ تعديل</button>`:''}
             ${!isRet?`<button class="btn p" style="padding:3px 8px;font-size:11px;background:linear-gradient(135deg,#1e40af,#1e3a8a);" onclick="openPay(${s.id},'sale')">💳 دفعة</button>`:''}
             ${!isRet?`<button class="btn s" style="padding:3px 8px;font-size:11px;color:#fbbf24;border-color:#5c4a23;" onclick="returnSale(${s.id})">↩️ مردود</button>`:''}
             ${!isRet?`<button class="btn s" style="padding:3px 8px;font-size:11px;color:#60a5fa;border-color:#1e3a5f;" onclick="warrantySale(${s.id})">🛡️ كفالة</button>`:''}
-            ${!isRet?`<button class="btn d" style="padding:3px 8px;font-size:11px;" onclick="deleteSale(${s.id})">🗑️</button>`:''}
+            ${!isRet && canPage('sales')?`<button class="btn d" style="padding:3px 8px;font-size:11px;" onclick="deleteSale(${s.id})">🗑️</button>`:''}
           </div></td></tr>`;
       }).join('')||'<tr><td colspan="8" style="text-align:center;color:#64748b;padding:20px;">لا توجد فواتير مطابقة</td></tr>'}</tbody>
     </table></div>`;
@@ -11072,11 +11549,11 @@ function salesListModal(){
         <td style="color:${rem>0?'#f87171':'#52b788'};">${rem.toLocaleString()} ${cur()}</td>
         <td><span class="badge ${isReturn?'y':s.status==='مدفوع'?'g':s.status==='مدفوع جزئياً'?'b':'y'}">${s.status}</span></td>
         <td><div style="display:flex;gap:4px;flex-wrap:wrap;">
-          ${!isReturn?`<button class="btn s" style="padding:3px 8px;font-size:11px;" onclick="openEditSale(${s.id})">✏️ تعديل</button>`:''}
+          ${!isReturn && canPage('sales')?`<button class="btn s" style="padding:3px 8px;font-size:11px;" onclick="openEditSale(${s.id})">✏️ تعديل</button>`:''}
           ${!isReturn?`<button class="btn p" style="padding:3px 8px;font-size:11px;background:linear-gradient(135deg,#1e40af,#1e3a8a);" onclick="openPay(${s.id},'sale')">💳</button>`:''}
           ${!isReturn?`<button class="btn s" style="padding:3px 8px;font-size:11px;color:#fbbf24;border-color:#5c4a23;" onclick="returnSale(${s.id})">↩️ مردود</button>`:''}
           ${!isReturn?`<button class="btn s" style="padding:3px 8px;font-size:11px;color:#60a5fa;border-color:#1e3a5f;" onclick="warrantySale(${s.id})">🛡️ كفالة</button>`:''}
-          <button class="btn d" style="padding:3px 8px;font-size:11px;" onclick="deleteSale(${s.id})">🗑️</button>
+          ${!isReturn && canPage('sales')?`<button class="btn d" style="padding:3px 8px;font-size:11px;" onclick="deleteSale(${s.id})">🗑️</button>`:''}
         </div></td>
       </tr>`;
     }).join('')}
@@ -11108,11 +11585,11 @@ function editSaleModal(s){
     const serials = item.serials_str ? String(item.serials_str).split(',').filter(Boolean) : [];
     const hasSerials = serials.length>0;
     return `
-  <tr id="esi-row-${item.product_id}" data-serials="${serials.join(',')}">
+  <tr id="esi-row-${item.product_id}" data-serials="${serials.join(',')}" data-discount="${item.discount||0}">
     <td style="font-weight:600;color:#f1f5f9;font-size:13px;">${esc(item.product_name||products.find(x=>x.id===item.product_id)?.name||'—')}
       ${hasSerials?`<div style="font-size:10px;color:#52b788;font-family:monospace;margin-top:2px;">📟 ${serials.map(esc).join(' ، ')}</div>`:''}
     </td>
-    <td><input class="inp" type="number" min="1" value="${item.qty}" id="esq-${item.product_id}" style="width:65px;padding:4px 7px;" ${hasSerials?'disabled title="لا يمكن تغيير كمية صنف مرتبط بسيريال من هنا"':''}/></td>
+    <td><input class="inp" type="number" min="1" value="${item.qty}" id="esq-${item.product_id}" style="width:65px;padding:4px 7px;" ${hasSerials?'readonly title="الكمية = عدد السيريالات — عدّلها من زر السيريالات"':''}/>${hasSerials?`<button class="btn s" style="padding:2px 7px;font-size:11px;margin-top:4px;display:block;" onclick="esOpenSerials(${item.product_id})">📟 السيريالات</button>`:''}</td>
     <td><input class="inp" type="number" min="0" step="0.01" value="${item.price}" id="esp-${item.product_id}" style="width:85px;padding:4px 7px;"/></td>
     <td style="color:#52b788;font-weight:700;">${((item.qty||0)*(item.price||0)).toLocaleString()} ${cur()}</td>
     <td><button class="btn d" style="padding:3px 7px;" onclick="removeEsItem(${item.product_id})">🗑️</button></td>
@@ -11162,7 +11639,7 @@ function editSaleModal(s){
       <button class="btn p" id="es-add-btn" style="white-space:nowrap;font-size:13px;">+ إضافة</button>
     </div>
     <div style="font-size:11px;color:#fbbf24;margin-top:6px;">
-      ⚠️ لا يمكن إضافة منتج متتبَّع بسيريال (📟) من هنا — لاختيار سيريال محدَّد، احذف الفاتورة وأعد إنشاءها من نقطة البيع.
+      📟 للمنتجات المتتبَّعة بسيريال: عند إضافتها أو تغيير كميتها تختار السيريالات المحدَّدة (الكمية = عدد السيريالات).
     </div>
   </div>
 
@@ -11180,6 +11657,81 @@ function editSaleModal(s){
     <button class="btn s" id="mc2">إغلاق</button>
   </div>
   </div></div>`;
+}
+
+// ── تعديل فاتورة بيع: اختيار السيريالات (الكمية = عدد السيريالات المختارة) ──
+window.esSync = function(){          // التقاط ما كُتب في النموذج قبل الانتقال لنافذة السيريالات
+  const d = MS.data; if(!d) return;
+  d.customer_id = document.getElementById('es-cust')?.value ? parseInt(document.getElementById('es-cust').value) : null;
+  d.date = document.getElementById('es-date')?.value || d.date;
+  d.pay_method = document.getElementById('es-pay')?.value || d.pay_method;
+  d.status = document.getElementById('es-status')?.value || d.status;
+  d.notes = document.getElementById('es-notes')?.value ?? d.notes;
+  const items = [];
+  document.querySelectorAll('#es-items-body tr').forEach(row=>{
+    const pid = parseInt(row.id.replace('esi-row-','')); if(!pid) return;
+    const qtyEl = row.querySelector('[id^="esq-"]'), prEl = row.querySelector('[id^="esp-"]'); if(!qtyEl||!prEl) return;
+    const orig = (d.items||[]).find(x=>x.product_id===pid) || {};
+    const prod = products.find(x=>x.id===pid);
+    items.push(Object.assign({product_id:pid, product_name:prod?.name||''}, orig,
+      {qty:parseInt(qtyEl.value)||1, price:parseFloat(prEl.value)||0,
+       discount: parseFloat(row.dataset.discount)||orig.discount||0,
+       serials_str: row.dataset.serials || ''}));
+  });
+  d.items = items;
+};
+window.esOpenSerials = async function(pid){
+  esSync();
+  const prod = products.find(x=>x.id===pid); if(!prod) return;
+  const it = (MS.data.items||[]).find(x=>x.product_id===pid);
+  const current = it && it.serials_str ? String(it.serials_str).split(',').filter(Boolean) : [];
+  let avail = [];
+  try{ avail = (await api('GET','/api/units?product_id='+pid+'&status=in_stock')).map(u=>u.serial); }catch(e){}
+  avail = avail.filter(sn=>!current.includes(sn));
+  MS = {type:'esSerials', data:{pid, name:prod.name, current, avail, parent:MS.data}};
+  render();
+};
+function esSerialsModal(d){
+  const chk = (sn,on)=>`<label style="display:flex;align-items:center;gap:5px;background:#161923;border:1px solid ${on?'#2d6a4f':'#2d3349'};border-radius:6px;padding:5px 10px;cursor:pointer;font-size:12px;font-family:monospace;color:#cbd5e1;">
+      <input type="checkbox" class="es-ser" data-serial="${esc(sn)}" ${on?'checked':''} style="width:14px;height:14px;"/>${esc(sn)}</label>`;
+  return `<div class="overlay" id="mover"><div class="modal" style="max-width:640px;">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
+    <div style="font-size:16px;font-weight:800;color:#f1f5f9;">📟 سيريالات: ${esc(d.name)}</div>
+    <button class="btn s" style="padding:4px 9px;" id="mc">✕</button>
+  </div>
+  <div id="merr"></div>
+  ${d.current.length?`<div style="font-size:12px;color:#94a3b8;margin-bottom:6px;">في الفاتورة حاليًا (ألغِ التحديد لإعادتها للمخزون):</div>
+  <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px;">${d.current.map(sn=>chk(sn,true)).join('')}</div>`:''}
+  <div style="font-size:12px;color:#94a3b8;margin-bottom:6px;">المتوفر بالمخزون (حدّد لإضافتها للفاتورة):</div>
+  <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px;max-height:220px;overflow-y:auto;">
+    ${d.avail.map(sn=>chk(sn,false)).join('') || '<span style="font-size:12px;color:#64748b;">لا توجد قطع أخرى متوفرة</span>'}
+  </div>
+  <div style="display:flex;gap:10px;">
+    <button class="btn p" id="ms" style="flex:1;justify-content:center;">✔ اعتماد (الكمية = عدد المحدَّد)</button>
+    <button class="btn s" id="es-back">رجوع دون تغيير</button>
+  </div></div></div>`;
+}
+
+// ── فاتورة شراء: تحرير سيريالات صنف (الكمية تتبع عدد السيريالات المضافة/المحذوفة) ──
+window.purEditSerials = function(idx){
+  const it = cart[idx]; if(!it) return;
+  MS = {type:'purSerials', data:{idx, name:it.name, text:(it.serials||[]).join('\n'), back:MS}};
+  render();
+};
+function purSerialsModal(d){
+  return `<div class="overlay" id="mover"><div class="modal" style="max-width:560px;">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
+    <div style="font-size:16px;font-weight:800;color:#f1f5f9;">📟 سيريالات: ${esc(d.name)}</div>
+    <button class="btn s" style="padding:4px 9px;" id="mc">✕</button>
+  </div>
+  <div id="merr"></div>
+  <label class="lbl">السيريالات (واحد في كل سطر أو مفصولة بفاصلة) — أضف سيريالات لزيادة الكمية، واحذف لتقليلها</label>
+  <textarea class="inp" id="pser-text" rows="9" style="font-family:monospace;font-size:13px;direction:ltr;">${esc(d.text)}</textarea>
+  <div style="font-size:12px;color:#64748b;margin:8px 0 12px;">السيريالات المباعة لا يمكن حذفها (يرفضها النظام عند الحفظ).</div>
+  <div style="display:flex;gap:10px;">
+    <button class="btn p" id="ms" style="flex:1;justify-content:center;">✔ اعتماد</button>
+    <button class="btn s" id="pser-back">رجوع دون تغيير</button>
+  </div></div></div>`;
 }
 
 window.removeEsItem = function(pid){
@@ -11787,7 +12339,7 @@ function chequeEndorseModal(d){
   const supId = d.supplier ? parseInt(d.supplier) : 0;
   const invs = !supId ? [] : purchases.filter(p=>parseInt(p.supplier_id)===supId && p.status!=='مردود' && (p.total||0)>0
                                                 && (p.remaining||0) >= (ch.amount||0) - 0.005);
-  const today = new Date().toISOString().slice(0,10);
+  const today = localDate();
   return `<div class="overlay" id="mover"><div class="modal" style="max-width:540px;">
   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;">
     <div style="font-size:16px;font-weight:800;color:#60a5fa;">🔁 تظهير شيك لمورد</div>
@@ -12058,7 +12610,7 @@ window.openAccountPay = async function(entityType, id, name){
 };
 
 function accountPayModal(d){
-  const today = new Date().toISOString().slice(0,10);
+  const today = localDate();
   const isSupplier = d.party_type === 'supplier';
 
   return `<div class="overlay" id="mover"><div class="modal" style="max-width:580px;">
@@ -12195,7 +12747,7 @@ window.delItem=async function(type,id){
 render();
 if(TOKEN){
   api('GET','/api/auth/me')
-    .then(u=>{USER=u; loadAll();})
+    .then(u=>{USER=u; if(u.must_change) render(); else loadAll();})
     .catch(()=>{TOKEN=null;localStorage.removeItem('token');render();});
 }
 </script>
@@ -12216,6 +12768,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin","*")
         self.end_headers()
         self.wfile.write(body)
+
+    def send_error_json(self, e):
+        print(f"خطأ داخلي: {type(e).__name__}: {e}", file=sys.stderr)
+        self.send_json(500, {"detail": "حدث خطأ داخلي، تحقق من البيانات المدخلة"})
 
     def do_OPTIONS(self):
         self.send_response(200)
@@ -12241,36 +12797,48 @@ class Handler(BaseHTTPRequestHandler):
                 code, data = handle_api("GET", self.path, {}, self)
                 self.send_json(code, data)
             except Exception as e:
-                self.send_json(500, {"detail": str(e)})
+                self.send_error_json(e)
         else:
             self.send_json(404, {"detail":"not found"})
 
     def read_body(self):
-        length = int(self.headers.get("Content-Length", 0))
+        try: length = int(self.headers.get("Content-Length", 0))
+        except ValueError: length = -1
+        # الطلبات غير المصادَقة صغيرة؛ الحد الكبير لاستعادة النسخ وصور الشيكات
+        limit = 60 * 1024 * 1024 if check_auth(self) else 64 * 1024
+        if length < 0 or length > limit:
+            self.close_connection = True
+            return None
         raw = self.rfile.read(length) if length else b"{}"
         try:    return json.loads(raw.decode("utf-8"))
         except: return {}
 
     def do_POST(self):
         try:
-            code, data = handle_api("POST", self.path, self.read_body(), self)
+            body = self.read_body()
+            if body is None:
+                return self.send_json(413, {"detail": "حجم الطلب أكبر من المسموح"})
+            code, data = handle_api("POST", self.path, body, self)
             self.send_json(code, data)
         except Exception as e:
-            self.send_json(500, {"detail": str(e)})
+            self.send_error_json(e)
 
     def do_PUT(self):
         try:
-            code, data = handle_api("PUT", self.path, self.read_body(), self)
+            body = self.read_body()
+            if body is None:
+                return self.send_json(413, {"detail": "حجم الطلب أكبر من المسموح"})
+            code, data = handle_api("PUT", self.path, body, self)
             self.send_json(code, data)
         except Exception as e:
-            self.send_json(500, {"detail": str(e)})
+            self.send_error_json(e)
 
     def do_DELETE(self):
         try:
             code, data = handle_api("DELETE", self.path, {}, self)
             self.send_json(code, data)
         except Exception as e:
-            self.send_json(500, {"detail": str(e)})
+            self.send_error_json(e)
 
 # ══════════════════════════════════════════════
 #  START
@@ -12283,7 +12851,7 @@ if __name__ == "__main__":
     print(f"\n السيرفر يعمل على المنفذ: {PORT}")
     print(f" افتح المتصفح على: http://localhost:{PORT}")
     print(f"\n المستخدم:    admin")
-    print(f" كلمة المرور: admin123")
+    print(f" كلمة المرور الأولى: {'قيمة ADMIN_PASSWORD' if os.environ.get('ADMIN_PASSWORD') else 'admin123 (سيُطلب تغييرها)'}")
     print(f"\n لايقاف البرنامج: اضغط Ctrl+C")
     print("=" * 48)
 
@@ -12295,7 +12863,6 @@ if __name__ == "__main__":
     
     def shutdown(sig, frame):
         print("\n⛔ Shutting down...")
-        server.shutdown()
         sys.exit(0)
     
     signal.signal(signal.SIGTERM, shutdown)
