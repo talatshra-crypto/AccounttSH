@@ -710,7 +710,7 @@ def api_allowed(c, u, method, parts, body, qs):
         return has("accounting", "reports")
     if ep == "payments_summary":
         return qs.get("party_type", [""])[0] in allowed_party_types(u)
-    if ep == "pay_account":
+    if ep in ("pay_account", "account_discount"):
         return body.get("party_type") in allowed_party_types(u, write=True)
     if ep == "payments":
         if read:
@@ -727,6 +727,7 @@ def api_allowed(c, u, method, parts, body, qs):
 
 #  DAO Classes (Data Access Objects)
 # ══════════════════════════════════════════════
+DISCOUNT_METHOD = "خصم"   # حركة على الحساب تُنقص الرصيد دون قبض نقدي
 CANCELLED = "ملغى"     # حالة طلب الخدمة الملغى: لا أجرة ولا قطع
 
 class StockError(Exception):
@@ -1824,6 +1825,7 @@ class ReportsDAO(BaseDAO):
             label = names.get(pay["ref_type"], "دفعة")
             if pay["ref_type"] != "account": label += f" #{pay['ref_id']}"
             if pay["method"] == "شيك": label += " (شيك)"
+            if pay["method"] == DISCOUNT_METHOD: label = "خصم على الحساب"
             add(pay["date"], 1, "payment", pay["id"], label, 0, pay["amount"] or 0)
         entries.sort(key=lambda e: (e["date"], e["order"], e["_k"]))
         bal = opening
@@ -3393,6 +3395,35 @@ def _route_api(method, path, body, req):
         c.commit(); c.close()
         return 201, {"ok": True, "payment_id": pay_id, "total_paid": amount}
 
+    # ── خصم على رصيد الحساب (مبلغ أو نسبة من المتبقي) ──
+    if ep == "account_discount" and method == "POST":
+        ptype = body.get("party_type")
+        try: pid_ = int(body.get("party_id") or 0)
+        except (TypeError, ValueError): pid_ = 0
+        party = (CustomersDAO if ptype == "customer" else SuppliersDAO).get_by_id(c, pid_) if ptype in ("customer", "supplier") else None
+        if not party:
+            c.close(); return 404, {"detail": "الحساب غير موجود"}
+        remaining = ReportsDAO.payments_summary(c, ptype, pid_)["total_remaining"]
+        try:
+            if body.get("mode") == "percent":
+                pct = float(body.get("value") or 0)
+                if not 0 < pct <= 100:
+                    raise ValueError
+                amount = round(remaining * pct / 100, 2)
+            else:
+                amount = round(float(body.get("value") or 0), 2)
+        except ValueError:
+            c.close(); return 400, {"detail": "قيمة الخصم غير صحيحة"}
+        if amount <= 0:
+            c.close(); return 400, {"detail": "لا يوجد مبلغ متبقٍ لتطبيق الخصم عليه" if remaining <= 0 else "قيمة الخصم يجب أن تكون أكبر من صفر"}
+        if amount > remaining + 0.005:
+            c.close(); return 400, {"detail": f"الخصم ({amount}) أكبر من المتبقي على الحساب ({remaining})"}
+        pay_id = PaymentsDAO.create(c, "account", 0, ptype, pid_, amount, DISCOUNT_METHOD,
+                                    body.get("date") or datetime.now().strftime("%Y-%m-%d"),
+                                    notes=body.get("notes", ""))
+        c.commit(); c.close()
+        return 201, {"ok": True, "payment_id": pay_id, "discount": amount, "remaining_after": round(remaining - amount, 2)}
+
     # ── PURCHASE RETURN (مردود) ──
     if ep == "purchase_return" and method == "POST":
         if not user_can_page(u, "purchases"):
@@ -4330,6 +4361,7 @@ function dashSupplierAlertCard(){
       <div style="display:flex;align-items:center;gap:8px;">
         <span class="badge y">${payable.toLocaleString()} ${cur()}</span>
         <button class="btn s" style="padding:3px 8px;font-size:11px;" onclick="openAccountPay('suppliers',${supplier.id},'${supplier.name.replace(/'/g,"\\'")}')">💳 تسديد</button>
+        <button class="btn s" style="padding:3px 8px;font-size:11px;" onclick="openAccountDisc('suppliers',${supplier.id},'${supplier.name.replace(/'/g,"\\'")}')">🏷️ خصم</button>
       </div>
     </div>`).join('')}
   </div>`;
@@ -4696,6 +4728,7 @@ function renderEntity(type,q=''){
     <td><span class="badge ${actualDue!==0?'y':'g'}">${actualDue.toLocaleString()} ${cur()}</span>${openingBalance?`<div style="font-size:10px;color:#64748b;margin-top:2px;">منها ${openingBalance.toLocaleString()} ${cur()} رصيد افتتاحي</div>`:''}</td>
     <td><div style="display:flex;gap:5px;">
       <button class="btn p" style="padding:4px 9px;font-size:12px;background:linear-gradient(135deg,#1e40af,#1e3a8a);" onclick="openAccountPay('${type}',${x.id},'${x.name}')">💳 دفعة</button>
+      <button class="btn s" style="padding:4px 9px;font-size:12px;" onclick="openAccountDisc('${type}',${x.id},'${x.name}')">🏷️ خصم</button>
       <button class="btn s" style="padding:4px 8px;" onclick="openPaymentsListModal('${type}',${x.id},'${x.name.replace(/'/g,"\\'")}')" title="سجل الدفعات (تعديل/حذف)">📋 الدفعات</button>
       ${type==='customers'?`<button class="btn s" style="padding:4px 8px;" onclick="copyCustomerStatement(${x.id})" title="نسخ كشف حساب جاهز للإرسال">📋</button>`:''}
       <button class="btn s" style="padding:4px 8px;" onclick="openEdit('${type}',${x.id})">✏️</button>
@@ -5551,6 +5584,7 @@ window.accTab = async function(tab){
       const salesPays    = pays.filter(p => p.ref_type==='sale' || p.ref_type==='service' || (p.ref_type==='account' && p.party_type==='customer'));
 
       function payRowLabel(p){
+        if(p.ref_type==='account' && p.method==='خصم') return {label:'🏷️ خصم على الحساب', cls:'y'};
         if(p.ref_type==='account') return {label:'💼 دفعة على الحساب', cls: p.party_type==='supplier'?'b':'g'};
         if(p.ref_type==='service') return {label:'🔧 خدمة #'+p.ref_id, cls:'y'};
         if(p.ref_type==='purchase') return {label:'فاتورة شراء #'+p.ref_id, cls:'b'};
@@ -5609,6 +5643,7 @@ window.accTab = async function(tab){
         <div style="display:flex;gap:8px;">
           <button class="btn p" style="padding:5px 12px;font-size:12px;"
             onclick="openAccountPay('suppliers',${s.id},'${s.name.replace(/'/g,"\\'")}')">💳 دفعة على الحساب</button>
+          <button class="btn s" style="font-size:12px;" onclick="openAccountDisc('suppliers',${s.id},'${s.name.replace(/'/g,"\\'")}')">🏷️ خصم على الحساب</button>
           <button class="btn p" style="padding:5px 12px;font-size:12px;background:linear-gradient(135deg,#1e40af,#1e3a8a);"
             onclick="openSupPaySummary(${s.id})">📊 كشف الحساب</button>
         </div>
@@ -5632,6 +5667,7 @@ window.accTab = async function(tab){
         <div style="display:flex;gap:8px;">
           <button class="btn p" style="padding:5px 12px;font-size:12px;"
             onclick="openAccountPay('customers',${c.id},'${c.name.replace(/'/g,"\\'")}')">💳 دفعة على الحساب</button>
+          <button class="btn s" style="font-size:12px;" onclick="openAccountDisc('customers',${c.id},'${c.name.replace(/'/g,"\\'")}')">🏷️ خصم على الحساب</button>
           <button class="btn p" style="padding:5px 12px;font-size:12px;"
             onclick="openCustPaySummary(${c.id})">📊 كشف الحساب</button>
         </div>
@@ -7380,6 +7416,7 @@ function modalHTML(){
   if(MS.type==='esSerials')  return esSerialsModal(MS.data||{});
   if(MS.type==='purSerials') return purSerialsModal(MS.data||{});
   if(MS.type==='accountpay') return accountPayModal(MS.data||{});
+  if(MS.type==='accountdisc') return accountDiscModal(MS.data||{});
   if(MS.type==='editpayment') return editPaymentModal(MS.data||{});
   if(MS.type==='done')     return doneModal(MS.data);
   if(MS.type==='unitpicker') return unitPickerModal(MS.data||{});
@@ -9921,6 +9958,22 @@ function bindModal(){
       render();
     };
     document.getElementById('edit-add-btn')?.addEventListener('click',addItemE);
+  }
+
+  // ── خصم على الحساب ──
+  if(MS?.type==='accountdisc'){
+    document.getElementById('ms').onclick = async()=>{
+      const errEl = document.getElementById('merr'), btn = document.getElementById('ms');
+      const value = parseFloat(document.getElementById('ad-value')?.value||0);
+      if(!value||value<=0){ errEl.innerHTML='<div class="err">أدخل قيمة أكبر من صفر</div>'; return; }
+      btn.disabled=true;
+      try{
+        const r = await api('POST','/api/account_discount',{party_type:MS.data.party_type, party_id:MS.data.party_id, value,
+          mode:document.getElementById('ad-mode').value, date:document.getElementById('ad-date').value, notes:document.getElementById('ad-notes').value});
+        const nm = MS.data.name; await loadAll(); closeM();
+        alert(`✅ خُصم ${r.discount.toLocaleString()} ${cur()} من حساب ${nm}`);
+      }catch(e){ errEl.innerHTML='<div class="err">'+esc(e.message)+'</div>'; btn.disabled=false; }
+    };
   }
 
   // ── دفعة على الحساب الكلي ──
@@ -12586,6 +12639,45 @@ window.bkDelete = async function(name){
   }catch(e){
     bkMsg('❌ خطأ: '+e.message,'err');
   }
+};
+
+// ══════════════════════════════════════════════
+//  خصم على رصيد الحساب (مبلغ أو نسبة)
+// ══════════════════════════════════════════════
+window.openAccountDisc = async function(entityType, id, name){
+  const party_type = entityType==='suppliers' ? 'supplier' : 'customer';
+  try{
+    const sm = await api('GET', `/api/payments_summary?party_type=${party_type}&party_id=${id}`);
+    MS = {type:'accountdisc', data:{party_type, party_id:id, name, remaining: sm.total_remaining||0}};
+    render();
+  }catch(e){ alert('خطأ: '+e.message); }
+};
+function accountDiscModal(d){
+  const rem = d.remaining||0;
+  return `<div class="overlay" id="mover"><div class="modal" style="max-width:460px;">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
+    <div><div style="font-size:16px;font-weight:800;color:#f1f5f9;">🏷️ خصم على حساب ${esc(d.name)}</div>
+    <div style="font-size:12px;color:#64748b;margin-top:2px;">${d.party_type==='supplier'?'مورد':'زبون'} — المتبقي الحالي: ${rem.toLocaleString()} ${cur()}</div></div>
+    <button class="btn s" style="padding:4px 9px;" id="mc">✕</button>
+  </div>
+  <div id="merr"></div>
+  <div class="g2" style="margin-bottom:12px;">
+    <div><label class="lbl">نوع الخصم</label>
+      <select class="inp" id="ad-mode" onchange="adPreview()"><option value="amount">مبلغ</option><option value="percent">نسبة % من المتبقي</option></select></div>
+    <div><label class="lbl">القيمة <span style="color:#f87171;">*</span></label>
+      <input class="inp" type="number" id="ad-value" min="0.01" step="0.01" oninput="adPreview()"/></div>
+    <div><label class="lbl">التاريخ</label><input class="inp" type="date" id="ad-date" value="${localDate()}"/></div>
+    <div><label class="lbl">ملاحظات</label><input class="inp" id="ad-notes" placeholder="سبب الخصم..."/></div>
+  </div>
+  <div class="stat" style="text-align:center;margin-bottom:14px;"><div style="font-size:11px;color:#64748b;">المتبقي بعد الخصم</div>
+    <div id="ad-after" style="font-size:16px;font-weight:800;color:#52b788;margin-top:4px;">${rem.toLocaleString()} ${cur()}</div></div>
+  <div style="display:flex;gap:10px;"><button class="btn p" id="ms" style="flex:1;justify-content:center;">💾 تطبيق الخصم</button><button class="btn s" id="mc2">إلغاء</button></div>
+  </div></div>`;
+}
+window.adPreview = function(){
+  const d=MS?.data||{}, v=parseFloat(document.getElementById('ad-value')?.value||0)||0;
+  const amt = document.getElementById('ad-mode')?.value==='percent' ? (d.remaining||0)*v/100 : v;
+  const el=document.getElementById('ad-after'); if(el) el.textContent=Math.max(0,(d.remaining||0)-amt).toLocaleString(undefined,{maximumFractionDigits:2})+' '+cur();
 };
 
 // ══════════════════════════════════════════════
